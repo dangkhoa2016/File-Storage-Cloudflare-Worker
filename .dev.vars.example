@@ -8,7 +8,13 @@ API_TOKEN=your-secret-api-token-here
 # Leave empty only for fully open local testing.
 ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:5173
 
-# Application log verbosity. Supported values: debug, info, warn, error.
+# ── Debug logging (recommended for local development only) ────────────────────
+# Set LOG_LEVEL=debug to enable detailed logs for every request processing step:
+#   - auth: token missing / invalid / ok
+#   - upload: storage type, adapter, binding/config check, D1 record, upload results
+#   - download/delete: file found, range headers, soft-delete status
+#   - error responses (send_error): logged with specific error codes and status
+# Default is "info" — logs only request_received and request_completed.
 LOG_LEVEL=debug
 
 # Emit JSON logs instead of plain text logs. Accepted values: true or false.

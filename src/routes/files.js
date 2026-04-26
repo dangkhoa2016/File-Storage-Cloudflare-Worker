@@ -8,6 +8,7 @@
 // DELETE /files/:id           — Soft-delete a file.
 
 import { send_error } from '../lib/errors.js';
+import { log_debug } from '../lib/logger.js';
 import { require_auth, optional_auth } from '../lib/auth.js';
 import { create_rate_limit_middleware } from '../lib/rate_limit.js';
 import { get_adapter, get_storage_type, IMPLEMENTED } from '../services/storage/registry.js';
@@ -93,7 +94,10 @@ async function handle_upload(c) {
 
   // ── 2. Resolve adapter ────────────────────────────────────────────────────
   const storage_type = get_storage_type(c, form_data);
+  log_debug(c, 'upload.storage_type_resolved', { storage_type });
+
   const adapter = get_adapter(storage_type);
+  log_debug(c, 'upload.adapter_resolved', { adapter_found: !!adapter });
 
   if (!adapter)
     return send_error(c, 400, 'UNSUPPORTED_STORAGE_TYPE',
@@ -105,11 +109,13 @@ async function handle_upload(c) {
 
   // ── 3. Validate adapter config (binding + credentials) ───────────────────
   const binding_check = adapter.validate_binding(c.env);
+  log_debug(c, 'upload.binding_check', { valid: binding_check.valid, error: binding_check.error ?? null });
   if (!binding_check.valid)
     return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
 
   const provider_config = adapter.extract_config(c, form_data);
   const config_check = adapter.validate_config(provider_config);
+  log_debug(c, 'upload.config_check', { valid: config_check.valid, missing: config_check.missing ?? null });
   if (!config_check.valid)
     return send_error(c, 400, 'MISSING_PROVIDER_CONFIG',
       'Missing required provider configuration.', config_check.missing);
@@ -130,6 +136,7 @@ async function handle_upload(c) {
     owner_id,
     checksum,
   });
+  log_debug(c, 'upload.db_record_created', { file_id, status: 'pending', storage_type });
 
   // ── 5. Stream upload via adapter ──────────────────────────────────────────
   let upload_result;
@@ -144,6 +151,7 @@ async function handle_upload(c) {
     console.error('Upload failed', { file_id, storage_type, error: err.message });
     return send_error(c, 502, 'UPLOAD_FAILED', 'Failed to upload file to storage provider.');
   }
+  log_debug(c, 'upload.complete', { file_id, storage_type, external_id: upload_result.external_id });
 
   // ── 6. Mark record ready ──────────────────────────────────────────────────
   await update_file_status(db, file_id, 'ready', upload_result.external_id);
@@ -200,6 +208,8 @@ async function handle_file_content(c, disposition) {
   if (!file || file.status !== 'ready')
     return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
 
+  log_debug(c, 'download.file_found', { file_id: id, storage_type: file.storage_type, access_level: file.access_level });
+
   if (file.access_level === 'private' && file.owner_id !== owner_id)
     return send_error(c, 403, 'ACCESS_DENIED', 'Authentication required to download this file.');
 
@@ -212,8 +222,16 @@ async function handle_file_content(c, disposition) {
   if (!binding_check.valid)
     return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
 
+  // Extract credentials for non-binding adapters (S3, B2) from env vars or request headers.
+  const provider_config = adapter.extract_config(c, null);
+  const config_check = adapter.validate_config(provider_config);
+  if (!config_check.valid)
+    return send_error(c, 503, 'MISSING_PROVIDER_CONFIG',
+      'Storage provider credentials are not configured for download.', config_check.missing);
+
   const range_header = c.req.header('range') ?? null;
-  const storage_object = await adapter.get_object(c.env, {}, file.external_id, range_header);
+  log_debug(c, 'download.fetching_object', { file_id: id, range: range_header ?? 'none' });
+  const storage_object = await adapter.get_object(c.env, provider_config, file.external_id, range_header);
 
   if (!storage_object)
     return send_error(c, 404, 'OBJECT_NOT_FOUND', 'File data not found in storage.');
@@ -228,7 +246,7 @@ async function handle_file_content(c, disposition) {
 
   headers.set('Content-Disposition', `${disposition}; filename="${file.name}"`);
 
-  if (range_header)
+  if (range_header && storage_object.supports_range !== false)
     return new Response(storage_object.body, { status: 206, headers });
 
   headers.set('Cache-Control', file.access_level === 'public' ? 'public, max-age=3600' : 'no-store');
@@ -256,11 +274,14 @@ async function handle_delete(c) {
   if (!file)
     return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
 
+  log_debug(c, 'delete.file_found', { file_id: id, storage_type: file.storage_type });
+
   if (file.owner_id !== owner_id)
     return send_error(c, 403, 'ACCESS_DENIED', 'You do not have permission to delete this file.');
 
   // Soft-delete metadata first so the file is inaccessible even if physical delete fails.
   await soft_delete_file(db, id);
+  log_debug(c, 'delete.soft_deleted', { file_id: id });
 
   // Best-effort physical delete via the correct adapter.
   if (file.external_id) {
@@ -268,10 +289,14 @@ async function handle_delete(c) {
     if (adapter) {
       const binding_ok = adapter.validate_binding(c.env);
       if (binding_ok.valid) {
-        await adapter.delete_object(c.env, {}, file.external_id).catch((err) => {
-          console.warn('Physical delete failed (file soft-deleted anyway)',
-            { id, storage_type: file.storage_type, error: err.message });
-        });
+        const provider_config = adapter.extract_config(c, null);
+        const config_ok = adapter.validate_config(provider_config);
+        if (config_ok.valid) {
+          await adapter.delete_object(c.env, provider_config, file.external_id).catch((err) => {
+            console.warn('Physical delete failed (file soft-deleted anyway)',
+              { id, storage_type: file.storage_type, error: err.message });
+          });
+        }
       }
     }
   }

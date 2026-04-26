@@ -1,4 +1,5 @@
 // Request logger middleware. Emits structured JSON logs or plain-text lines.
+// Debug logging is only active when LOG_LEVEL=debug (set in .dev.vars for local dev).
 
 function generate_request_id() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -31,6 +32,24 @@ function emit_log(fields, { log_level = 'info', structured_logging_enabled = tru
   }
 }
 
+// Debug-only log helper. No-op unless LOG_LEVEL=debug.
+// Usage: log_debug(c, 'auth.missing_token', { header: 'none' })
+function log_debug(c, event, fields = {}) {
+  const config = c.get?.('config');
+  if (!config || config.log_level !== 'debug')
+    return;
+
+  emit_log(
+    {
+      requestId: c.get('requestId') ?? 'unknown',
+      level: 'debug',
+      event,
+      ...fields,
+    },
+    { log_level: 'debug', structured_logging_enabled: config.structured_logging_enabled }
+  );
+}
+
 async function logger_middleware(c, next) {
   const request_id = generate_request_id();
   const start_ms = Date.now();
@@ -45,6 +64,21 @@ async function logger_middleware(c, next) {
   c.set('requestId', request_id);
   c.header('X-Request-Id', request_id);
 
+  // Debug: dump incoming headers (masked sensitive values)
+  if (config?.log_level === 'debug') {
+    const headers = {};
+    for (const [k, v] of c.req.raw.headers.entries()) {
+      const lower = k.toLowerCase();
+      if (lower === 'authorization')
+        headers[k] = v ? `${v.slice(0, 14)}…[masked]` : '(empty)';
+      else if (lower.includes('secret') || lower.includes('key'))
+        headers[k] = '…[masked]';
+      else
+        headers[k] = v;
+    }
+    emit_log({ requestId: request_id, method, url, event: 'request_headers', headers }, log_opts);
+  }
+
   emit_log({ requestId: request_id, method, url, event: 'request_received' }, log_opts);
 
   await next();
@@ -54,4 +88,4 @@ async function logger_middleware(c, next) {
   emit_log({ requestId: request_id, method, url, statusCode: status_code, durationMs: duration_ms, event: 'request_completed' }, log_opts);
 }
 
-export { logger_middleware, emit_log, generate_request_id };
+export { logger_middleware, emit_log, generate_request_id, log_debug };

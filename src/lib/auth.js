@@ -4,6 +4,7 @@
 // On failure: returns 401 Unauthorized.
 
 import { send_error } from './errors.js';
+import { log_debug } from './logger.js';
 
 // Extracts the Bearer token from the Authorization header.
 // Returns the token string or null.
@@ -63,19 +64,25 @@ async function require_auth(c, next) {
 
   if (!api_token) {
     // API_TOKEN not configured — fail closed for security.
+    log_debug(c, 'auth.not_configured', { hint: 'Set API_TOKEN in .dev.vars for local dev or via secret for production.' });
     return send_error(c, 503, 'AUTH_NOT_CONFIGURED', 'Authentication is not configured on this server.');
   }
 
   const provided_token = extract_bearer_token(c.req.header('authorization'));
 
-  if (!provided_token)
+  if (!provided_token) {
+    log_debug(c, 'auth.missing_token', { header: c.req.header('authorization') ?? '(absent)' });
     return send_error(c, 401, 'MISSING_TOKEN', 'Authorization header with Bearer token is required.');
+  }
 
   const valid = await timing_safe_equal(provided_token, api_token);
-  if (!valid)
+  if (!valid) {
+    log_debug(c, 'auth.invalid_token', { provided_length: provided_token.length });
     return send_error(c, 401, 'INVALID_TOKEN', 'Invalid or expired token.');
+  }
 
   // MVP: single token maps to owner_id = 1.
+  log_debug(c, 'auth.ok', { owner_id: 1 });
   c.set('owner_id', 1);
   await next();
 }
