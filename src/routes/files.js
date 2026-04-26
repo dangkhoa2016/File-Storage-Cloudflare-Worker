@@ -1,0 +1,299 @@
+// File routes — Phase 1 MVP (R2 + D1).
+//
+// POST   /files               — Upload a file (multipart/form-data or octet-stream).
+// GET    /files               — List files owned by the authenticated user.
+// GET    /files/:id           — Get file metadata.
+// GET    /files/:id/content   — Stream file content inline. Range header supported.
+// GET    /files/:id/download  — Download file as attachment. Range header supported.
+// DELETE /files/:id           — Soft-delete a file.
+
+import { send_error } from '../lib/errors.js';
+import { require_auth, optional_auth } from '../lib/auth.js';
+import { create_rate_limit_middleware } from '../lib/rate_limit.js';
+import { get_adapter, get_storage_type, IMPLEMENTED } from '../services/storage/registry.js';
+import {
+  create_file_record,
+  get_active_file,
+  update_file_status,
+  soft_delete_file,
+  list_files_for_owner,
+  delete_file_record
+} from '../services/d1_metadata.js';
+
+// Derives the file extension from a filename string.
+function get_extension(filename) {
+  if (!filename)
+    return null;
+
+  const dot_index = filename.lastIndexOf('.');
+  if (dot_index < 0 || dot_index === filename.length - 1)
+    return null;
+
+  return filename.slice(dot_index + 1).toLowerCase();
+}
+
+// Sanitises a filename: strips directory traversal characters.
+function sanitize_filename(filename) {
+  if (!filename)
+    return 'upload';
+
+  // Remove path separators and null bytes.
+  return filename.replace(/[/\\?%*:|"<>\0]/g, '_').slice(0, 255) || 'upload';
+}
+
+// POST /files
+async function handle_upload(c) {
+  const config = c.get('config');
+  const db = c.env?.FILE_DB;
+  const owner_id = c.get('owner_id');
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  const content_type_header = c.req.header('content-type') ?? '';
+  const max_size = config?.max_upload_size_bytes ?? 10 * 1024 * 1024;
+
+  // ── 1. Parse request body ──────────────────────────────────────────────────
+  let stream, filename, content_type, declared_size, checksum, form_data = null;
+
+  if (content_type_header.includes('multipart/form-data')) {
+    try {
+      form_data = await c.req.formData();
+    } catch {
+      return send_error(c, 400, 'INVALID_BODY', 'Failed to parse multipart/form-data body.');
+    }
+
+    const file_entry = form_data.get('file');
+    if (!file_entry || typeof file_entry === 'string')
+      return send_error(c, 400, 'MISSING_FILE', 'A "file" field is required in the form data.');
+
+    filename      = sanitize_filename(file_entry.name || 'upload');
+    content_type  = file_entry.type || 'application/octet-stream';
+    declared_size = file_entry.size;
+    stream        = file_entry.stream();
+    checksum      = form_data.get('checksum') ?? null;
+
+    if (declared_size > max_size)
+      return send_error(c, 413, 'FILE_TOO_LARGE', `File exceeds maximum allowed size of ${max_size} bytes.`);
+  } else {
+    const content_length = Number.parseInt(c.req.header('content-length') ?? '0', 10);
+
+    if (Number.isFinite(content_length) && content_length > max_size)
+      return send_error(c, 413, 'FILE_TOO_LARGE', `File exceeds maximum allowed size of ${max_size} bytes.`);
+
+    filename      = sanitize_filename(c.req.header('x-filename') || 'upload');
+    content_type  = content_type_header || 'application/octet-stream';
+    declared_size = Number.isFinite(content_length) && content_length > 0 ? content_length : null;
+    stream        = c.req.raw.body;
+    checksum      = c.req.header('x-checksum') ?? null;
+
+    if (!stream)
+      return send_error(c, 400, 'MISSING_BODY', 'Request body is required for octet-stream upload.');
+  }
+
+  // ── 2. Resolve adapter ────────────────────────────────────────────────────
+  const storage_type = get_storage_type(c, form_data);
+  const adapter = get_adapter(storage_type);
+
+  if (!adapter)
+    return send_error(c, 400, 'UNSUPPORTED_STORAGE_TYPE',
+      `Unsupported storage type "${storage_type}". Supported: ${Object.keys(IMPLEMENTED).join(', ')} (and stubs: s3, backblaze, uploadcare, kv).`);
+
+  if (!IMPLEMENTED.has(storage_type))
+    return send_error(c, 501, 'NOT_IMPLEMENTED',
+      `Storage type "${storage_type}" is not yet implemented. Currently available: r2.`);
+
+  // ── 3. Validate adapter config (binding + credentials) ───────────────────
+  const binding_check = adapter.validate_binding(c.env);
+  if (!binding_check.valid)
+    return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
+
+  const provider_config = adapter.extract_config(c, form_data);
+  const config_check = adapter.validate_config(provider_config);
+  if (!config_check.valid)
+    return send_error(c, 400, 'MISSING_PROVIDER_CONFIG',
+      'Missing required provider configuration.', config_check.missing);
+
+  // ── 4. Insert pending record into D1 ─────────────────────────────────────
+  const access_level = c.req.query('access_level') === 'public' ? 'public' : 'private';
+  const file_id  = crypto.randomUUID();
+  const extension = get_extension(filename);
+
+  await create_file_record(db, {
+    id: file_id,
+    name: filename,
+    size: declared_size ?? 0,
+    mime_type: content_type,
+    extension,
+    access_level,
+    storage_type,
+    owner_id,
+    checksum,
+  });
+
+  // ── 5. Stream upload via adapter ──────────────────────────────────────────
+  let upload_result;
+  try {
+    upload_result = await adapter.upload(c.env, provider_config, file_id, stream, {
+      content_type,
+      size: declared_size,
+      checksum,
+    });
+  } catch (err) {
+    await delete_file_record(db, file_id).catch(() => {});
+    console.error('Upload failed', { file_id, storage_type, error: err.message });
+    return send_error(c, 502, 'UPLOAD_FAILED', 'Failed to upload file to storage provider.');
+  }
+
+  // ── 6. Mark record ready ──────────────────────────────────────────────────
+  await update_file_status(db, file_id, 'ready', upload_result.external_id);
+
+  const file = await get_active_file(db, file_id);
+  return c.json({ data: file }, 201);
+}
+
+// GET /files
+async function handle_list(c) {
+  const db = c.env?.FILE_DB;
+  const owner_id = c.get('owner_id');
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  const limit = Math.min(Number.parseInt(c.req.query('limit') ?? '50', 10) || 50, 100);
+  const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0', 10) || 0, 0);
+
+  const files = await list_files_for_owner(db, owner_id, { limit, offset });
+  return c.json({ data: files, limit, offset });
+}
+
+// GET /files/:id
+async function handle_get_metadata(c) {
+  const db = c.env?.FILE_DB;
+  const id = c.req.param('id');
+  const owner_id = c.get('owner_id');
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  const file = await get_active_file(db, id);
+  if (!file)
+    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+
+  // Private files are only visible to their owner.
+  if (file.access_level === 'private' && file.owner_id !== owner_id)
+    return send_error(c, 403, 'ACCESS_DENIED', 'You do not have permission to access this file.');
+
+  return c.json({ data: file });
+}
+
+// GET /files/:id/content and GET /files/:id/download
+async function handle_file_content(c, disposition) {
+  const db = c.env?.FILE_DB;
+  const id = c.req.param('id');
+  const owner_id = c.get('owner_id');
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  const file = await get_active_file(db, id);
+  if (!file || file.status !== 'ready')
+    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+
+  if (file.access_level === 'private' && file.owner_id !== owner_id)
+    return send_error(c, 403, 'ACCESS_DENIED', 'Authentication required to download this file.');
+
+  // Resolve the adapter that was used when the file was uploaded.
+  const adapter = get_adapter(file.storage_type);
+  if (!adapter)
+    return send_error(c, 500, 'ADAPTER_NOT_FOUND', `No adapter found for storage type "${file.storage_type}".`);
+
+  const binding_check = adapter.validate_binding(c.env);
+  if (!binding_check.valid)
+    return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
+
+  const range_header = c.req.header('range') ?? null;
+  const storage_object = await adapter.get_object(c.env, {}, file.external_id, range_header);
+
+  if (!storage_object)
+    return send_error(c, 404, 'OBJECT_NOT_FOUND', 'File data not found in storage.');
+
+  // Build clean response headers — never forward provider-internal headers.
+  const headers = new Headers();
+  headers.set('Content-Type', file.mime_type || 'application/octet-stream');
+  headers.set('X-Content-Type-Options', 'nosniff');
+
+  if (storage_object.size)
+    headers.set('Content-Length', String(storage_object.size));
+
+  headers.set('Content-Disposition', `${disposition}; filename="${file.name}"`);
+
+  if (range_header)
+    return new Response(storage_object.body, { status: 206, headers });
+
+  headers.set('Cache-Control', file.access_level === 'public' ? 'public, max-age=3600' : 'no-store');
+  return new Response(storage_object.body, { status: 200, headers });
+}
+
+async function handle_inline_content(c) {
+  return handle_file_content(c, 'inline');
+}
+
+async function handle_download(c) {
+  return handle_file_content(c, 'attachment');
+}
+
+// DELETE /files/:id
+async function handle_delete(c) {
+  const db = c.env?.FILE_DB;
+  const id = c.req.param('id');
+  const owner_id = c.get('owner_id');
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  const file = await get_active_file(db, id);
+  if (!file)
+    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+
+  if (file.owner_id !== owner_id)
+    return send_error(c, 403, 'ACCESS_DENIED', 'You do not have permission to delete this file.');
+
+  // Soft-delete metadata first so the file is inaccessible even if physical delete fails.
+  await soft_delete_file(db, id);
+
+  // Best-effort physical delete via the correct adapter.
+  if (file.external_id) {
+    const adapter = get_adapter(file.storage_type);
+    if (adapter) {
+      const binding_ok = adapter.validate_binding(c.env);
+      if (binding_ok.valid) {
+        await adapter.delete_object(c.env, {}, file.external_id).catch((err) => {
+          console.warn('Physical delete failed (file soft-deleted anyway)',
+            { id, storage_type: file.storage_type, error: err.message });
+        });
+      }
+    }
+  }
+
+  return c.json({ data: { id, deleted: true } });
+}
+
+function register_file_routes(app) {
+  const upload_limiter = create_rate_limit_middleware('UPLOAD_RATE_LIMITER');
+  const download_limiter = create_rate_limit_middleware('DOWNLOAD_RATE_LIMITER');
+
+  // Authenticated write routes.
+  app.post('/files', require_auth, upload_limiter, handle_upload);
+  app.get('/files', require_auth, handle_list);
+  app.delete('/files/:id', require_auth, handle_delete);
+
+  // GET metadata — optional auth (owner sees private, anyone sees public).
+  app.get('/files/:id', optional_auth, handle_get_metadata);
+
+  // File content routes — optional auth + dedicated rate limiter.
+  app.get('/files/:id/content', optional_auth, download_limiter, handle_inline_content);
+  app.get('/files/:id/download', optional_auth, download_limiter, handle_download);
+}
+
+export { register_file_routes };

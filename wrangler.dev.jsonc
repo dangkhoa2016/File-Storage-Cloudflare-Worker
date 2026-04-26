@@ -1,0 +1,51 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "file-storage-cloudflare-worker-dev",
+  "main": "src/index.js",
+  "compatibility_date": "2026-04-20",
+
+  "vars": {
+    "API_TOKEN": "dev-token-user-1-change-me",
+    "ALLOWED_ORIGINS": "http://localhost:3000",
+    "LOG_LEVEL": "debug",
+    "ENABLE_STRUCTURED_LOGGING": "false",
+    "MAX_UPLOAD_SIZE_BYTES": "10485760"
+  },
+
+  "r2_buckets": [
+    {
+      "binding": "FILE_BUCKET",
+      "bucket_name": "file-storage-r2-dev"
+    }
+  ],
+
+  "d1_databases": [
+    {
+      "binding": "FILE_DB",
+      "database_name": "file-storage-d1-db-dev",
+      "database_id": "file-storage-d1-db-dev",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  "kv_namespaces": [
+    {
+      "binding": "FILE_KV",
+      "preview_id": "file-storage-kv-dev",
+      "id": "file-storage-kv-dev"
+    }
+  ],
+
+  "ratelimits": [
+    {
+      "name": "UPLOAD_RATE_LIMITER",
+      "namespace_id": "3101",
+      "simple": { "limit": 50, "period": 60 }
+    },
+    {
+      "name": "DOWNLOAD_RATE_LIMITER",
+      "namespace_id": "3102",
+      "simple": { "limit": 200, "period": 60 }
+    }
+  ]
+}

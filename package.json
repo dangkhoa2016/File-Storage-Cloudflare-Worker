@@ -1,0 +1,37 @@
+{
+  "name": "file-storage-cloudflare-worker",
+  "version": "1.0.0",
+  "private": true,
+  "author": "Đăng Khoa <i.am@dangkhoa.dev>",
+  "license": "MIT",
+  "description": "Cloudflare Worker File Storage Gateway — R2 + D1 + Hono.js.",
+  "type": "module",
+  "scripts": {
+    "dev": "node dev.js --env dev",
+    "dev:staging": "node deploy.js --env staging --render-only && node dev.js --env staging",
+    "dev:prod": "node deploy.js --env prod --render-only && node dev.js --env prod",
+    "deploy": "node deploy.js --env prod",
+    "deploy:dev": "node deploy.js --env dev",
+    "deploy:staging": "node deploy.js --env staging",
+    "deploy:prod": "node deploy.js --env prod",
+    "render:staging-config": "node deploy.js --env staging --render-only",
+    "render:prod-config": "node deploy.js --env prod --render-only",
+    "db:migrate:local": "CI=true wrangler d1 migrations apply file-storage-d1-db-dev --config wrangler.dev.jsonc --local",
+    "db:migrate:dev:remote": "wrangler d1 migrations apply file-storage-d1-db-dev --config wrangler.dev.jsonc --remote",
+    "db:migrate:staging:remote": "node deploy.js --env staging --render-only && wrangler d1 migrations apply file-storage-d1-db-staging --config wrangler.staging.jsonc --remote",
+    "db:migrate:prod:remote": "node deploy.js --env prod --render-only && wrangler d1 migrations apply file-storage-d1-db --config wrangler.prod.jsonc --remote",
+    "lint": "eslint ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "hono": "^4.12.14"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.2.1",
+    "globals": "^17.5.0",
+    "wrangler": "^4.83.0"
+  }
+}

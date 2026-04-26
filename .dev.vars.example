@@ -1,0 +1,18 @@
+# Local development reference values.
+# Copy this file to .dev.vars only if you need an explicit local env file.
+
+# Bearer token used by auth middleware for protected API routes.
+API_TOKEN=your-secret-api-token-here
+
+# Comma-separated browser origins allowed by the CORS middleware.
+# Leave empty only for fully open local testing.
+ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:5173
+
+# Application log verbosity. Supported values: debug, info, warn, error.
+LOG_LEVEL=debug
+
+# Emit JSON logs instead of plain text logs. Accepted values: true or false.
+ENABLE_STRUCTURED_LOGGING=true
+
+# Maximum accepted upload size in bytes. 10485760 = 10 MiB.
+MAX_UPLOAD_SIZE_BYTES=10485760

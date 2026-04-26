@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+dist/
+*.log
+.dev.vars
+.env.production
+.env.staging
+wrangler.prod.jsonc
+wrangler.staging.jsonc
