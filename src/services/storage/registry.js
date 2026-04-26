@@ -7,6 +7,7 @@ import s3 from './s3.js';
 import backblaze from './backblaze.js';
 import uploadcare from './uploadcare.js';
 import kv from './kv.js';
+import d1_content from './d1_content.js';
 
 // Registry: storage_type → adapter object.
 const ADAPTERS = {
@@ -15,6 +16,7 @@ const ADAPTERS = {
   backblaze,
   uploadcare,
   kv,
+  d1: d1_content,
 };
 
 // Returns the adapter for the given storage_type, or null if unknown.
@@ -42,6 +44,6 @@ function get_storage_type(c, form_data = null) {
 }
 
 // Fully-implemented adapters (not stubs). Attempting to use others → 501.
-const IMPLEMENTED = new Set(['r2']);
+const IMPLEMENTED = new Set(['r2', 's3', 'backblaze', 'd1', 'kv']);
 
 export { get_adapter, get_storage_type, IMPLEMENTED, ADAPTERS };

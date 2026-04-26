@@ -97,7 +97,7 @@ async function handle_upload(c) {
   log_debug(c, 'upload.storage_type_resolved', { storage_type });
 
   const adapter = get_adapter(storage_type);
-  log_debug(c, 'upload.adapter_resolved', { adapter_found: !!adapter });
+  log_debug(c, 'upload.adapter_resolved', { adapter_name: adapter ? adapter.name : null });
 
   if (!adapter)
     return send_error(c, 400, 'UNSUPPORTED_STORAGE_TYPE',

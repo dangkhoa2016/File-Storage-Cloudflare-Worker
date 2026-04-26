@@ -1,14 +1,17 @@
-// Cloudflare KV Storage Adapter (Phase 2 — stub).
-// Uses Cloudflare KV binding (env.FILE_KV) — no per-request credentials needed.
-// Note: KV is suited for small files (< 25 MB). Not recommended for large file storage.
+// Cloudflare KV Storage Adapter.
+// Stores file content as an ArrayBuffer in a KV namespace (binding: FILE_KV).
+// Suitable for files up to 25 MB. Supports binary and text content.
+// No per-request credentials required — binding-only adapter.
+//
+// Key format: "files/<file_id>"
+// Range requests: supported via manual byte slicing (KV has no native range API).
 
-import { make_object_key, not_implemented } from './base.js';
+import { make_object_key, parse_range_header } from './base.js';
 
 const ADAPTER_NAME = 'kv';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
-// KV is binding-only. No per-request credentials.
 function extract_config(_c, _form_data) {
   return {};
 }
@@ -17,7 +20,6 @@ function validate_config(_config) {
   return { valid: true };
 }
 
-// Verify that the KV namespace binding is present.
 function validate_binding(env) {
   if (!env?.FILE_KV)
     return { valid: false, error: 'KV namespace binding (FILE_KV) is not configured.' };
@@ -25,21 +27,52 @@ function validate_binding(env) {
   return { valid: true };
 }
 
-// ── Operations (Phase 2) ──────────────────────────────────────────────────────
+// ── Upload ────────────────────────────────────────────────────────────────────
 
-async function upload(_env, _config, file_id, _stream, _meta) {
-  // KV does not support streaming writes natively; full buffering is required.
-  // Implement in Phase 2 when explicitly targeting KV for small-file use cases.
-  void make_object_key(file_id); // key format preview — used in Phase 2 implementation
-  not_implemented(ADAPTER_NAME, 'upload');
+// Buffers the full stream and writes it to KV as an ArrayBuffer.
+async function upload(env, _config, file_id, stream, _meta) {
+  const buffer = await new Response(stream).arrayBuffer();
+  const key = make_object_key(file_id);
+
+  await env.FILE_KV.put(key, buffer);
+
+  return { external_id: key };
 }
 
-async function get_object(_env, _config, _external_id, _range_header) {
-  not_implemented(ADAPTER_NAME, 'get_object');
+// ── Download ──────────────────────────────────────────────────────────────────
+
+// Fetches the stored ArrayBuffer and returns a streamable response object.
+// Range slicing is done in-memory since KV has no native range API.
+async function get_object(env, _config, external_id, range_header) {
+  const buffer = await env.FILE_KV.get(external_id, { type: 'arrayBuffer' });
+  if (!buffer)
+    return null;
+
+  const range = range_header ? parse_range_header(range_header) : null;
+
+  let slice = buffer;
+  if (range) {
+    const total = buffer.byteLength;
+    if (range.suffix !== undefined) {
+      slice = buffer.slice(Math.max(0, total - range.suffix));
+    } else {
+      const start = range.offset ?? 0;
+      const end = range.length !== undefined ? start + range.length : total;
+      slice = buffer.slice(start, Math.min(end, total));
+    }
+  }
+
+  return {
+    body: new Response(slice).body,
+    size: slice.byteLength,
+    supports_range: true,
+  };
 }
 
-async function delete_object(_env, _config, _external_id) {
-  not_implemented(ADAPTER_NAME, 'delete_object');
+// ── Delete ────────────────────────────────────────────────────────────────────
+
+async function delete_object(env, _config, external_id) {
+  await env.FILE_KV.delete(external_id);
 }
 
 export default {
@@ -51,3 +84,4 @@ export default {
   get_object,
   delete_object,
 };
+
