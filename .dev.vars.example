@@ -25,6 +25,10 @@ ENABLE_STRUCTURED_LOGGING=true
 # Maximum accepted upload size in bytes. 10485760 = 10 MiB.
 MAX_UPLOAD_SIZE_BYTES=10485760
 
+# Master key used to encrypt/decrypt sensitive per-user provider settings in D1.
+# Use a long random string (recommended at least 32 bytes of entropy).
+STORAGE_SETTINGS_MASTER_KEY=replace-with-long-random-master-key
+
 # Set DEBUG_SQL=true to print every SQL statement + bound parameters (d1_metadata.js).
 DEBUG_SQL=true
 

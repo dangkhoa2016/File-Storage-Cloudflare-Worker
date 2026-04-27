@@ -13,6 +13,11 @@ import { require_auth, optional_auth } from '../lib/auth.js';
 import { create_rate_limit_middleware } from '../lib/rate_limit.js';
 import { get_adapter, get_storage_type, IMPLEMENTED } from '../services/storage/registry.js';
 import {
+  get_user_storage_settings,
+  merge_storage_config,
+  upsert_user_storage_settings,
+} from '../services/d1_user_storage_settings.js';
+import {
   create_file_record,
   get_active_file,
   update_file_status,
@@ -20,6 +25,88 @@ import {
   list_files_for_owner,
   delete_file_record
 } from '../services/d1_metadata.js';
+
+function adapter_supports_user_settings(adapter) {
+  return typeof adapter?.extract_request_config === 'function';
+}
+
+function has_config_values(config = {}) {
+  return Object.values(config).some((value) => {
+    if (typeof value === 'string')
+      return value.trim().length > 0;
+
+    return value !== null && value !== undefined;
+  });
+}
+
+async function load_stored_provider_config(c, db, owner_id, storage_type) {
+  if (!db || owner_id == null)
+    return null;
+
+  try {
+    return await get_user_storage_settings(c.env, db, owner_id, storage_type, {
+      runtime_config: c.get('config'),
+    });
+  } catch (error) {
+    console.warn('Failed to load stored provider config', { owner_id, storage_type, error: error.message });
+    return null;
+  }
+}
+
+async function resolve_provider_config(c, db, adapter, storage_type, owner_id, form_data = null) {
+  const live_config = adapter.extract_config(c, form_data);
+  const live_config_check = adapter.validate_config(live_config);
+
+  if (live_config_check.valid || !adapter_supports_user_settings(adapter)) {
+    return {
+      provider_config: live_config,
+      config_check: live_config_check,
+      config_source: 'request_or_env',
+    };
+  }
+
+  const stored_config = await load_stored_provider_config(c, db, owner_id, storage_type);
+  if (!stored_config) {
+    return {
+      provider_config: live_config,
+      config_check: live_config_check,
+      config_source: 'request_or_env',
+    };
+  }
+
+  const merged_config = merge_storage_config(live_config, stored_config);
+  return {
+    provider_config: merged_config,
+    config_check: adapter.validate_config(merged_config),
+    config_source: 'stored_fallback',
+  };
+}
+
+async function persist_user_provider_config(c, db, adapter, storage_type, owner_id, form_data = null) {
+  if (!db || owner_id == null || !adapter_supports_user_settings(adapter))
+    return;
+
+  const request_config = adapter.extract_request_config(c, form_data);
+  if (!has_config_values(request_config))
+    return;
+
+  const request_config_check = adapter.validate_config(request_config);
+  if (!request_config_check.valid)
+    return;
+
+  try {
+    await upsert_user_storage_settings(c.env, db, {
+      user_id: owner_id,
+      storage_type,
+      config: request_config,
+    }, {
+      runtime_config: c.get('config'),
+    });
+    log_debug(c, 'storage.user_config_persisted', { owner_id, storage_type });
+  } catch (error) {
+    console.warn('Failed to persist provider config', { owner_id, storage_type, error: error.message });
+  }
+}
 
 // Derives the file extension from a filename string.
 function get_extension(filename) {
@@ -113,9 +200,15 @@ async function handle_upload(c) {
   if (!binding_check.valid)
     return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
 
-  const provider_config = adapter.extract_config(c, form_data);
-  const config_check = adapter.validate_config(provider_config);
-  log_debug(c, 'upload.config_check', { valid: config_check.valid, missing: config_check.missing ?? null });
+  const { provider_config, config_check, config_source } = await resolve_provider_config(
+    c,
+    db,
+    adapter,
+    storage_type,
+    owner_id,
+    form_data
+  );
+  log_debug(c, 'upload.config_check', { valid: config_check.valid, missing: config_check.missing ?? null, source: config_source });
   if (!config_check.valid)
     return send_error(c, 400, 'MISSING_PROVIDER_CONFIG',
       'Missing required provider configuration.', config_check.missing);
@@ -152,6 +245,8 @@ async function handle_upload(c) {
     return send_error(c, 502, 'UPLOAD_FAILED', 'Failed to upload file to storage provider.');
   }
   log_debug(c, 'upload.complete', { file_id, storage_type, external_id: upload_result.external_id });
+
+  await persist_user_provider_config(c, db, adapter, storage_type, owner_id, form_data);
 
   // ── 6. Mark record ready ──────────────────────────────────────────────────
   await update_file_status(c.env, db, file_id, 'ready', upload_result.external_id);
@@ -222,9 +317,16 @@ async function handle_file_content(c, disposition) {
   if (!binding_check.valid)
     return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
 
-  // Extract credentials for non-binding adapters (S3, B2) from env vars or request headers.
-  const provider_config = adapter.extract_config(c, null);
-  const config_check = adapter.validate_config(provider_config);
+  // Extract credentials from env/request first, then fall back to the uploader's stored provider config.
+  const { provider_config, config_check, config_source } = await resolve_provider_config(
+    c,
+    db,
+    adapter,
+    file.storage_type,
+    file.owner_id,
+    null
+  );
+  log_debug(c, 'download.config_check', { valid: config_check.valid, missing: config_check.missing ?? null, source: config_source });
   if (!config_check.valid)
     return send_error(c, 503, 'MISSING_PROVIDER_CONFIG',
       'Storage provider credentials are not configured for download.', config_check.missing);
@@ -289,8 +391,14 @@ async function handle_delete(c) {
     if (adapter) {
       const binding_ok = adapter.validate_binding(c.env);
       if (binding_ok.valid) {
-        const provider_config = adapter.extract_config(c, null);
-        const config_ok = adapter.validate_config(provider_config);
+        const { provider_config, config_check: config_ok } = await resolve_provider_config(
+          c,
+          db,
+          adapter,
+          file.storage_type,
+          file.owner_id,
+          null
+        );
         if (config_ok.valid) {
           await adapter.delete_object(c.env, provider_config, file.external_id).catch((err) => {
             console.warn('Physical delete failed (file soft-deleted anyway)',

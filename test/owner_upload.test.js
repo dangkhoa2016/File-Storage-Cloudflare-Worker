@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { build_app } from '../src/index.js';
+import { ADAPTERS } from '../src/services/storage/registry.js';
+
+const TEST_STORAGE_SETTINGS_MASTER_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
 function format_timestamp(index) {
   return new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString().replace('T', ' ').slice(0, 19);
@@ -44,6 +47,7 @@ class FakeD1Database {
   constructor() {
     this.files = new Map();
     this.users = new Map();
+    this.user_storage_settings = new Map();
     this.sequence = 0;
   }
 
@@ -125,6 +129,23 @@ class FakeD1Database {
       return { success: true };
     }
 
+    if (sql.startsWith('INSERT INTO user_storage_settings')) {
+      const [user_id, storage_type, config_json] = params;
+      const stamp = this.next_timestamp().stamp;
+      const key = `${user_id}:${storage_type}`;
+      const existing = this.user_storage_settings.get(key);
+
+      this.user_storage_settings.set(key, {
+        user_id,
+        storage_type,
+        config_json,
+        created_at: existing?.created_at ?? stamp,
+        updated_at: stamp,
+      });
+
+      return { success: true };
+    }
+
     throw new Error(`Unsupported run SQL in test fake: ${sql}`);
   }
 
@@ -152,6 +173,12 @@ class FakeD1Database {
       const [id] = params;
       const file = this.files.get(id);
       return file && file.deleted_at === null ? clone_file(file) : null;
+    }
+
+    if (sql === 'SELECT config_json FROM user_storage_settings WHERE user_id = ? AND storage_type = ? LIMIT 1') {
+      const [user_id, storage_type] = params;
+      const row = this.user_storage_settings.get(`${user_id}:${storage_type}`);
+      return row ? { config_json: row.config_json } : null;
     }
 
     throw new Error(`Unsupported first SQL in test fake: ${sql}`);
@@ -197,6 +224,69 @@ class FakeR2Bucket {
 
   async delete(key) {
     this.objects.delete(key);
+  }
+}
+
+class FakeCredentialAdapter {
+  constructor() {
+    this.name = 's3';
+    this.objects = new Map();
+    this.upload_calls = [];
+    this.download_calls = [];
+    this.delete_calls = [];
+  }
+
+  extract_request_config(c) {
+    return {
+      access_key_id: c.req.header('x-s3-access-key-id') ?? null,
+      secret_access_key: c.req.header('x-s3-secret-access-key') ?? null,
+      region: c.req.header('x-s3-region') ?? null,
+      bucket_name: c.req.header('x-s3-bucket-name') ?? null,
+    };
+  }
+
+  extract_config(c) {
+    return this.extract_request_config(c);
+  }
+
+  validate_config(config) {
+    const missing = Object.entries(config)
+      .filter(([, value]) => !value)
+      .map(([field]) => field);
+
+    return missing.length > 0
+      ? { valid: false, missing }
+      : { valid: true };
+  }
+
+  validate_binding() {
+    return { valid: true };
+  }
+
+  async upload(_env, config, file_id, stream) {
+    const body = stream ? await new Response(stream).text() : '';
+    this.upload_calls.push({ config: { ...config }, file_id, body });
+    this.objects.set(`fake-bucket/files/${file_id}`, body);
+    return { external_id: `fake-bucket/files/${file_id}` };
+  }
+
+  async get_object(_env, config, external_id) {
+    this.download_calls.push({ config: { ...config }, external_id });
+    const body = this.objects.get(external_id);
+
+    if (body == null)
+      return null;
+
+    return {
+      body: new Response(body).body,
+      size: body.length,
+      supports_range: true,
+    };
+  }
+
+  async delete_object(_env, config, external_id) {
+    this.delete_calls.push({ config: { ...config }, external_id });
+    this.objects.delete(external_id);
   }
 }
 
@@ -298,4 +388,87 @@ test('disabled users cannot upload files', async () => {
   const payload = await response.json();
   assert.equal(payload.code, 'INVALID_TOKEN');
   assert.equal(database.files.size, 0);
+});
+
+test('stored provider credentials are reused for download without resending headers', async () => {
+  const original_s3_adapter = ADAPTERS.s3;
+  const fake_s3_adapter = new FakeCredentialAdapter();
+  ADAPTERS.s3 = fake_s3_adapter;
+
+  try {
+    const app = build_app();
+    const database = new FakeD1Database();
+    database.seed_user({ id: 11, name: 's3-user', token: 'token-s3-user' });
+    const env = {
+      FILE_DB: database,
+      FILE_BUCKET: new FakeR2Bucket(),
+      LOG_LEVEL: 'error',
+      ENABLE_STRUCTURED_LOGGING: 'false',
+      STORAGE_SETTINGS_MASTER_KEY: TEST_STORAGE_SETTINGS_MASTER_KEY,
+    };
+
+    const upload_response = await app.fetch(
+      new Request('http://local.test/files?access_level=private&storage_type=s3', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer token-s3-user',
+          'content-type': 'text/plain',
+          'x-filename': 's3-owned.txt',
+          'x-s3-access-key-id': 'AKIAIOSFODNN7EXAMPLE',
+          'x-s3-secret-access-key': 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+          'x-s3-region': 'us-east-1',
+          'x-s3-bucket-name': 'fake-bucket',
+        },
+        body: 'hello persisted credentials',
+      }),
+      env
+    );
+
+    assert.equal(upload_response.status, 201);
+    const upload_payload = await upload_response.json();
+    const persisted_settings = database.user_storage_settings.get('11:s3');
+
+    assert.ok(persisted_settings);
+    assert.ok(!persisted_settings.config_json.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.ok(!persisted_settings.config_json.includes('wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'));
+
+    const encrypted_payload = JSON.parse(persisted_settings.config_json);
+    assert.equal(encrypted_payload.v, 1);
+    assert.equal(encrypted_payload.alg, 'AES-GCM');
+    assert.equal(typeof encrypted_payload.iv, 'string');
+    assert.equal(typeof encrypted_payload.ciphertext, 'string');
+
+    const download_response = await app.fetch(
+      new Request(`http://local.test/files/${upload_payload.data.id}/download`, {
+        method: 'GET',
+        headers: {
+          authorization: 'Bearer token-s3-user',
+        },
+      }),
+      env
+    );
+
+    assert.equal(download_response.status, 200);
+    assert.equal(await download_response.text(), 'hello persisted credentials');
+    assert.equal(fake_s3_adapter.download_calls.length, 1);
+    assert.equal(fake_s3_adapter.download_calls[0].config.bucket_name, 'fake-bucket');
+    assert.equal(fake_s3_adapter.download_calls[0].config.region, 'us-east-1');
+
+    const delete_response = await app.fetch(
+      new Request(`http://local.test/files/${upload_payload.data.id}`, {
+        method: 'DELETE',
+        headers: {
+          authorization: 'Bearer token-s3-user',
+        },
+      }),
+      env
+    );
+
+    assert.equal(delete_response.status, 200);
+    assert.equal(fake_s3_adapter.delete_calls.length, 1);
+    assert.equal(fake_s3_adapter.delete_calls[0].config.bucket_name, 'fake-bucket');
+    assert.equal(fake_s3_adapter.delete_calls[0].config.region, 'us-east-1');
+  } finally {
+    ADAPTERS.s3 = original_s3_adapter;
+  }
 });

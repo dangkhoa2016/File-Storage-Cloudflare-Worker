@@ -5,6 +5,10 @@
 //   extract_config(c, form_data?)
 //     → Extract per-request credentials from form fields / headers.
 //     → Returns a plain object (may be empty for binding-only adapters).
+
+//   extract_request_config?(c, form_data?)
+//     → Extract only user-supplied credential values from form fields / headers.
+//     → Used when persisting per-user provider config without copying env-level secrets.
 //
 //   validate_config(config)
 //     → Verify all required credential fields are present.

@@ -45,12 +45,16 @@ function is_local_origin(origin) {
 function get_runtime_config(env = {}) {
   const allowed_origins = parse_csv(env.ALLOWED_ORIGINS);
   const allowed_origins_set = new Set(allowed_origins);
+  const storage_settings_master_key = typeof env.STORAGE_SETTINGS_MASTER_KEY === 'string' && env.STORAGE_SETTINGS_MASTER_KEY.trim()
+    ? env.STORAGE_SETTINGS_MASTER_KEY.trim()
+    : null;
 
   return {
     allowed_origins,
     log_level: env.LOG_LEVEL ?? 'info',
     structured_logging_enabled: parse_boolean(env.ENABLE_STRUCTURED_LOGGING, true),
     max_upload_size_bytes: parse_integer(env.MAX_UPLOAD_SIZE_BYTES, 10 * 1024 * 1024),
+    storage_settings_master_key,
 
     is_origin_allowed(origin) {
       if (!origin)

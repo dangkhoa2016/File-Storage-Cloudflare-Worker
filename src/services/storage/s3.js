@@ -32,14 +32,24 @@ const BUCKET_RE     = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
+function extract_request_config(c, form_data = null) {
+  return {
+    access_key_id: pick(form_data, 's3_access_key_id', c, 'x-s3-access-key-id') || null,
+    secret_access_key: pick(form_data, 's3_secret_access_key', c, 'x-s3-secret-access-key') || null,
+    region: pick(form_data, 's3_region', c, 'x-s3-region') || null,
+    bucket_name: pick(form_data, 's3_bucket_name', c, 'x-s3-bucket-name') || null,
+  };
+}
+
 // Credentials from env take priority over per-request values to prevent credential injection.
 function extract_config(c, form_data = null) {
   const env = c.env ?? {};
+  const request_config = extract_request_config(c, form_data);
   return {
-    access_key_id:     env.S3_ACCESS_KEY_ID     || pick(form_data, 's3_access_key_id',     c, 'x-s3-access-key-id')     || null,
-    secret_access_key: env.S3_SECRET_ACCESS_KEY || pick(form_data, 's3_secret_access_key', c, 'x-s3-secret-access-key') || null,
-    region:            env.S3_REGION            || pick(form_data, 's3_region',             c, 'x-s3-region')             || null,
-    bucket_name:       env.S3_BUCKET_NAME       || pick(form_data, 's3_bucket_name',        c, 'x-s3-bucket-name')        || null,
+    access_key_id:     env.S3_ACCESS_KEY_ID     || request_config.access_key_id || null,
+    secret_access_key: env.S3_SECRET_ACCESS_KEY || request_config.secret_access_key || null,
+    region:            env.S3_REGION            || request_config.region || null,
+    bucket_name:       env.S3_BUCKET_NAME       || request_config.bucket_name || null,
   };
 }
 
@@ -220,6 +230,7 @@ async function delete_object(_env, config, external_id) {
 export default {
   name: ADAPTER_NAME,
   extract_config,
+  extract_request_config,
   validate_config,
   validate_binding,
   upload,

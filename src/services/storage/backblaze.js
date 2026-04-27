@@ -34,13 +34,22 @@ const B2_BUCKET_RE  = /^[a-zA-Z0-9]{16,32}$/;
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
+function extract_request_config(c, form_data = null) {
+  return {
+    application_key_id: pick(form_data, 'b2_application_key_id', c, 'x-b2-application-key-id') || null,
+    application_key: pick(form_data, 'b2_application_key', c, 'x-b2-application-key') || null,
+    bucket_id: pick(form_data, 'b2_bucket_id', c, 'x-b2-bucket-id') || null,
+  };
+}
+
 // Env vars take priority to prevent credential injection.
 function extract_config(c, form_data = null) {
   const env = c.env ?? {};
+  const request_config = extract_request_config(c, form_data);
   return {
-    application_key_id: env.B2_APPLICATION_KEY_ID || pick(form_data, 'b2_application_key_id', c, 'x-b2-application-key-id') || null,
-    application_key:    env.B2_APPLICATION_KEY    || pick(form_data, 'b2_application_key',    c, 'x-b2-application-key')    || null,
-    bucket_id:          env.B2_BUCKET_ID          || pick(form_data, 'b2_bucket_id',          c, 'x-b2-bucket-id')          || null,
+    application_key_id: env.B2_APPLICATION_KEY_ID || request_config.application_key_id || null,
+    application_key:    env.B2_APPLICATION_KEY    || request_config.application_key || null,
+    bucket_id:          env.B2_BUCKET_ID          || request_config.bucket_id || null,
   };
 }
 
@@ -234,6 +243,7 @@ async function delete_object(_env, config, external_id) {
 export default {
   name: ADAPTER_NAME,
   extract_config,
+  extract_request_config,
   validate_config,
   validate_binding,
   upload,
