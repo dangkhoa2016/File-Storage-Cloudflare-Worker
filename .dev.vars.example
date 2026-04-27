@@ -2,6 +2,14 @@
 # Copy this file to .dev.vars only if you need an explicit local env file.
 
 # Bearer token used by auth middleware for protected API routes.
+# ── Required ──────────────────────────────────────────────────────────────────
+# Preferred multi-user auth mapping for upload/list/delete ownership.
+# Format: {"<owner_id>":"<bearer-token>"}
+# Example: API_TOKENS_JSON={"1":"token-user-1","2":"token-user-2"}
+# To generate a random value, use: openssl rand -hex 32
+# API_TOKENS_JSON={"1":"replace-me","2":"replace-me-too"}
+
+# Single-user fallback. When used alone, the bearer token maps to owner_id = 1.
 API_TOKEN=your-secret-api-token-here
 
 # Comma-separated browser origins allowed by the CORS middleware.

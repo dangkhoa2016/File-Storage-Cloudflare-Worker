@@ -125,7 +125,7 @@ async function handle_upload(c) {
   const file_id  = crypto.randomUUID();
   const extension = get_extension(filename);
 
-  await create_file_record(db, {
+  await create_file_record(c.env, db, {
     id: file_id,
     name: filename,
     size: declared_size ?? 0,
@@ -147,16 +147,16 @@ async function handle_upload(c) {
       checksum,
     });
   } catch (err) {
-    await delete_file_record(db, file_id).catch(() => {});
+    await delete_file_record(c.env, db, file_id).catch(() => {});
     console.error('Upload failed', { file_id, storage_type, error: err.message });
     return send_error(c, 502, 'UPLOAD_FAILED', 'Failed to upload file to storage provider.');
   }
   log_debug(c, 'upload.complete', { file_id, storage_type, external_id: upload_result.external_id });
 
   // ── 6. Mark record ready ──────────────────────────────────────────────────
-  await update_file_status(db, file_id, 'ready', upload_result.external_id);
+  await update_file_status(c.env, db, file_id, 'ready', upload_result.external_id);
 
-  const file = await get_active_file(db, file_id);
+  const file = await get_active_file(c.env, db, file_id);
   return c.json({ data: file }, 201);
 }
 
@@ -171,7 +171,7 @@ async function handle_list(c) {
   const limit = Math.min(Number.parseInt(c.req.query('limit') ?? '50', 10) || 50, 100);
   const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0', 10) || 0, 0);
 
-  const files = await list_files_for_owner(db, owner_id, { limit, offset });
+  const files = await list_files_for_owner(c.env, db, owner_id, { limit, offset });
   return c.json({ data: files, limit, offset });
 }
 
@@ -184,7 +184,7 @@ async function handle_get_metadata(c) {
   if (!db)
     return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
 
-  const file = await get_active_file(db, id);
+  const file = await get_active_file(c.env, db, id);
   if (!file)
     return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
 
@@ -204,7 +204,7 @@ async function handle_file_content(c, disposition) {
   if (!db)
     return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
 
-  const file = await get_active_file(db, id);
+  const file = await get_active_file(c.env, db, id);
   if (!file || file.status !== 'ready')
     return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
 
@@ -270,7 +270,7 @@ async function handle_delete(c) {
   if (!db)
     return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
 
-  const file = await get_active_file(db, id);
+  const file = await get_active_file(c.env, db, id);
   if (!file)
     return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
 
@@ -280,7 +280,7 @@ async function handle_delete(c) {
     return send_error(c, 403, 'ACCESS_DENIED', 'You do not have permission to delete this file.');
 
   // Soft-delete metadata first so the file is inaccessible even if physical delete fails.
-  await soft_delete_file(db, id);
+  await soft_delete_file(c.env, db, id);
   log_debug(c, 'delete.soft_deleted', { file_id: id });
 
   // Best-effort physical delete via the correct adapter.

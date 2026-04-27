@@ -1,6 +1,6 @@
 // Bearer-token authentication middleware.
-// Validates: Authorization: Bearer <API_TOKEN>
-// On success: sets c.var.owner_id = 1 (MVP — single static token maps to owner 1).
+// Validates Authorization: Bearer <token> against configured auth tokens.
+// On success: sets c.var.owner_id to the mapped user id.
 // On failure: returns 401 Unauthorized.
 
 import { send_error } from './errors.js';
@@ -57,14 +57,31 @@ async function timing_safe_equal(a, b) {
   return diff === 0;
 }
 
+async function resolve_owner_id(provided_token, config) {
+  const auth_tokens = config?.auth_tokens ?? [];
+
+  for (const auth_token of auth_tokens) {
+    const valid = await timing_safe_equal(provided_token, auth_token.token);
+    if (valid)
+      return auth_token.owner_id;
+  }
+
+  return null;
+}
+
 // Strict auth middleware — rejects unauthenticated requests.
 async function require_auth(c, next) {
   const config = c.get('config');
-  const api_token = config?.api_token ?? null;
+  const auth_tokens = config?.auth_tokens ?? [];
+  const auth_config_error = config?.auth_config_error ?? null;
 
-  if (!api_token) {
-    // API_TOKEN not configured — fail closed for security.
-    log_debug(c, 'auth.not_configured', { hint: 'Set API_TOKEN in .dev.vars for local dev or via secret for production.' });
+  if (auth_config_error) {
+    log_debug(c, 'auth.invalid_config', { error: auth_config_error });
+    return send_error(c, 503, 'AUTH_NOT_CONFIGURED', 'Authentication is configured incorrectly on this server.');
+  }
+
+  if (auth_tokens.length === 0) {
+    log_debug(c, 'auth.not_configured', { hint: 'Set API_TOKEN for a single user or API_TOKENS_JSON for multi-user auth.' });
     return send_error(c, 503, 'AUTH_NOT_CONFIGURED', 'Authentication is not configured on this server.');
   }
 
@@ -75,15 +92,14 @@ async function require_auth(c, next) {
     return send_error(c, 401, 'MISSING_TOKEN', 'Authorization header with Bearer token is required.');
   }
 
-  const valid = await timing_safe_equal(provided_token, api_token);
-  if (!valid) {
+  const owner_id = await resolve_owner_id(provided_token, config);
+  if (owner_id === null) {
     log_debug(c, 'auth.invalid_token', { provided_length: provided_token.length });
     return send_error(c, 401, 'INVALID_TOKEN', 'Invalid or expired token.');
   }
 
-  // MVP: single token maps to owner_id = 1.
-  log_debug(c, 'auth.ok', { owner_id: 1 });
-  c.set('owner_id', 1);
+  log_debug(c, 'auth.ok', { owner_id });
+  c.set('owner_id', owner_id);
   await next();
 }
 
@@ -91,14 +107,19 @@ async function require_auth(c, next) {
 // but does NOT block unauthenticated requests (used for public file downloads).
 async function optional_auth(c, next) {
   const config = c.get('config');
-  const api_token = config?.api_token ?? null;
   const provided_token = extract_bearer_token(c.req.header('authorization'));
 
-  if (api_token && provided_token) {
-    const valid = await timing_safe_equal(provided_token, api_token);
-    if (valid)
-      c.set('owner_id', 1);
+  if (!provided_token) {
+    await next();
+    return;
   }
+
+  if (config?.auth_config_error)
+    return send_error(c, 503, 'AUTH_NOT_CONFIGURED', 'Authentication is configured incorrectly on this server.');
+
+  const owner_id = await resolve_owner_id(provided_token, config);
+  if (owner_id !== null)
+    c.set('owner_id', owner_id);
 
   await next();
 }

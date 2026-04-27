@@ -1,0 +1,259 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { build_app } from '../src/index.js';
+
+function format_timestamp(index) {
+  return new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function clone_file(file) {
+  if (!file)
+    return null;
+
+  const public_file = { ...file };
+  delete public_file._created_index;
+  return { ...public_file };
+}
+
+class FakeD1Statement {
+  constructor(database, sql) {
+    this.database = database;
+    this.sql = sql.replace(/\s+/g, ' ').trim();
+    this.params = [];
+  }
+
+  bind(...params) {
+    this.params = params;
+    return this;
+  }
+
+  async run() {
+    return this.database.run(this.sql, this.params);
+  }
+
+  async first() {
+    return this.database.first(this.sql, this.params);
+  }
+
+  async all() {
+    return this.database.all(this.sql, this.params);
+  }
+}
+
+class FakeD1Database {
+  constructor() {
+    this.files = new Map();
+    this.sequence = 0;
+  }
+
+  prepare(sql) {
+    return new FakeD1Statement(this, sql);
+  }
+
+  next_timestamp() {
+    this.sequence += 1;
+    return { stamp: format_timestamp(this.sequence), index: this.sequence };
+  }
+
+  async run(sql, params) {
+    if (sql.startsWith('INSERT INTO files')) {
+      const [id, name, size, mime_type, extension, storage_type, access_level, owner_id, checksum] = params;
+      const created = this.next_timestamp();
+      this.files.set(id, {
+        id,
+        name,
+        size,
+        mime_type,
+        extension,
+        status: 'pending',
+        storage_type,
+        access_level,
+        owner_id,
+        checksum,
+        external_id: null,
+        created_at: created.stamp,
+        updated_at: created.stamp,
+        deleted_at: null,
+        _created_index: created.index,
+      });
+      return { success: true };
+    }
+
+    if (sql.startsWith('UPDATE files SET status = ?, external_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')) {
+      const [status, external_id, id] = params;
+      const file = this.files.get(id);
+      file.status = status;
+      file.external_id = external_id;
+      file.updated_at = this.next_timestamp().stamp;
+      return { success: true };
+    }
+
+    if (sql.startsWith('UPDATE files SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')) {
+      const [status, id] = params;
+      const file = this.files.get(id);
+      file.status = status;
+      file.updated_at = this.next_timestamp().stamp;
+      return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE files SET status = 'deleted', deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")) {
+      const [id] = params;
+      const file = this.files.get(id);
+      const deleted_at = this.next_timestamp().stamp;
+      file.status = 'deleted';
+      file.deleted_at = deleted_at;
+      file.updated_at = deleted_at;
+      return { success: true };
+    }
+
+    if (sql.startsWith('DELETE FROM files WHERE id = ?')) {
+      const [id] = params;
+      this.files.delete(id);
+      return { success: true };
+    }
+
+    throw new Error(`Unsupported run SQL in test fake: ${sql}`);
+  }
+
+  async first(sql, params) {
+    if (sql === 'SELECT * FROM files WHERE id = ?') {
+      const [id] = params;
+      return clone_file(this.files.get(id));
+    }
+
+    if (sql === 'SELECT * FROM files WHERE id = ? AND deleted_at IS NULL') {
+      const [id] = params;
+      const file = this.files.get(id);
+      return file && file.deleted_at === null ? clone_file(file) : null;
+    }
+
+    throw new Error(`Unsupported first SQL in test fake: ${sql}`);
+  }
+
+  async all(sql, params) {
+    if (sql === 'SELECT * FROM files WHERE owner_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ? OFFSET ?') {
+      const [owner_id, limit, offset] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.owner_id === owner_id && file.deleted_at === null)
+        .sort((left, right) => right._created_index - left._created_index)
+        .slice(offset, offset + limit)
+        .map((file) => clone_file(file));
+
+      return { results };
+    }
+
+    throw new Error(`Unsupported all SQL in test fake: ${sql}`);
+  }
+}
+
+class FakeR2Bucket {
+  constructor() {
+    this.objects = new Map();
+  }
+
+  async put(key, stream, options = {}) {
+    const body = stream ? await new Response(stream).text() : '';
+    this.objects.set(key, { body, options });
+  }
+
+  async get(key) {
+    const object = this.objects.get(key);
+    if (!object)
+      return null;
+
+    return {
+      body: new Response(object.body).body,
+      size: object.body.length,
+      supports_range: true,
+    };
+  }
+
+  async delete(key) {
+    this.objects.delete(key);
+  }
+}
+
+async function upload_file(app, env, token, filename, body) {
+  const response = await app.fetch(
+    new Request('http://local.test/files?access_level=private', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'text/plain',
+        'x-filename': filename,
+      },
+      body,
+    }),
+    env
+  );
+
+  assert.equal(response.status, 201);
+  const payload = await response.json();
+  return payload.data;
+}
+
+async function list_files(app, env, token) {
+  const response = await app.fetch(
+    new Request('http://local.test/files', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}` },
+    }),
+    env
+  );
+
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  return payload.data;
+}
+
+test('uploads are isolated by authenticated owner_id', async () => {
+  const app = build_app();
+  const env = {
+    API_TOKENS_JSON: JSON.stringify({ 1: 'token-user-1', 2: 'token-user-2' }),
+    FILE_DB: new FakeD1Database(),
+    FILE_BUCKET: new FakeR2Bucket(),
+    LOG_LEVEL: 'error',
+    ENABLE_STRUCTURED_LOGGING: 'false',
+  };
+
+  const user_one_file = await upload_file(app, env, 'token-user-1', 'alpha.txt', 'alpha');
+  const user_two_file = await upload_file(app, env, 'token-user-2', 'beta.txt', 'beta');
+
+  assert.equal(user_one_file.owner_id, 1);
+  assert.equal(user_two_file.owner_id, 2);
+  assert.match(user_one_file.external_id, /^files\//);
+  assert.match(user_two_file.external_id, /^files\//);
+
+  const user_one_files = await list_files(app, env, 'token-user-1');
+  const user_two_files = await list_files(app, env, 'token-user-2');
+
+  assert.deepEqual(user_one_files.map((file) => file.id), [user_one_file.id]);
+  assert.deepEqual(user_two_files.map((file) => file.id), [user_two_file.id]);
+
+  const metadata_response = await app.fetch(
+    new Request(`http://local.test/files/${user_one_file.id}`, {
+      method: 'GET',
+      headers: { authorization: 'Bearer token-user-2' },
+    }),
+    env
+  );
+
+  assert.equal(metadata_response.status, 403);
+});
+
+test('legacy API_TOKEN still maps writes to owner_id 1', async () => {
+  const app = build_app();
+  const env = {
+    API_TOKEN: 'legacy-token',
+    FILE_DB: new FakeD1Database(),
+    FILE_BUCKET: new FakeR2Bucket(),
+    LOG_LEVEL: 'error',
+    ENABLE_STRUCTURED_LOGGING: 'false',
+  };
+
+  const file = await upload_file(app, env, 'legacy-token', 'legacy.txt', 'legacy');
+  assert.equal(file.owner_id, 1);
+
+  const files = await list_files(app, env, 'legacy-token');
+  assert.deepEqual(files.map((item) => item.id), [file.id]);
+});

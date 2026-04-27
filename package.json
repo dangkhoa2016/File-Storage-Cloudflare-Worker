@@ -20,7 +20,8 @@
     "db:migrate:dev:remote": "wrangler d1 migrations apply file-storage-d1-db-dev --config wrangler.dev.jsonc --remote",
     "db:migrate:staging:remote": "node deploy.js --env staging --render-only && wrangler d1 migrations apply file-storage-d1-db-staging --config wrangler.staging.jsonc --remote",
     "db:migrate:prod:remote": "node deploy.js --env prod --render-only && wrangler d1 migrations apply file-storage-d1-db --config wrangler.prod.jsonc --remote",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20"
