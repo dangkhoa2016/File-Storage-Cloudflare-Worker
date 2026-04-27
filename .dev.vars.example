@@ -1,16 +1,10 @@
 # Local development reference values.
 # Copy this file to .dev.vars only if you need an explicit local env file.
 
-# Bearer token used by auth middleware for protected API routes.
-# ── Required ──────────────────────────────────────────────────────────────────
-# Preferred multi-user auth mapping for upload/list/delete ownership.
-# Format: {"<owner_id>":"<bearer-token>"}
-# Example: API_TOKENS_JSON={"1":"token-user-1","2":"token-user-2"}
-# To generate a random value, use: openssl rand -hex 32
-# API_TOKENS_JSON={"1":"replace-me","2":"replace-me-too"}
-
-# Single-user fallback. When used alone, the bearer token maps to owner_id = 1.
-API_TOKEN=your-secret-api-token-here
+# ── Authentication note ───────────────────────────────────────────────────────
+# Authentication now reads Bearer tokens from the D1 `users` table.
+# After running migrations, edit `seeds/0001_users.sql` with your tokens, then run:
+# npm run db:seed:local
 
 # Comma-separated browser origins allowed by the CORS middleware.
 # Leave empty only for fully open local testing.
@@ -18,7 +12,7 @@ ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:5173
 
 # ── Debug logging (recommended for local development only) ────────────────────
 # Set LOG_LEVEL=debug to enable detailed logs for every request processing step:
-#   - auth: token missing / invalid / ok
+#   - auth: token missing / invalid / ok / users lookup failures
 #   - upload: storage type, adapter, binding/config check, D1 record, upload results
 #   - download/delete: file found, range headers, soft-delete status
 #   - error responses (send_error): logged with specific error codes and status

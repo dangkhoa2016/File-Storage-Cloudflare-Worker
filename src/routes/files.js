@@ -211,7 +211,7 @@ async function handle_file_content(c, disposition) {
   log_debug(c, 'download.file_found', { file_id: id, storage_type: file.storage_type, access_level: file.access_level });
 
   if (file.access_level === 'private' && file.owner_id !== owner_id)
-    return send_error(c, 403, 'ACCESS_DENIED', 'Authentication required to download this file.');
+    return send_error(c, 403, 'ACCESS_DENIED', 'Invalid access token or insufficient permissions to download this file.');
 
   // Resolve the adapter that was used when the file was uploaded.
   const adapter = get_adapter(file.storage_type);

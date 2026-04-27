@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS files (
     storage_type TEXT NOT NULL DEFAULT 'r2',
     access_level TEXT DEFAULT 'private' CHECK(access_level IN ('public', 'private')),
 
-    -- Integer owner identifier (maps to the authenticated user).
+    -- Integer owner identifier (maps to users.id after auth lookup).
     owner_id INTEGER NOT NULL,
 
     -- SHA-256 checksum provided by the client or returned by the provider.

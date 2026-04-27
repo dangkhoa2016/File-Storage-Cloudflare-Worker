@@ -43,11 +43,24 @@ class FakeD1Statement {
 class FakeD1Database {
   constructor() {
     this.files = new Map();
+    this.users = new Map();
     this.sequence = 0;
   }
 
   prepare(sql) {
     return new FakeD1Statement(this, sql);
+  }
+
+  seed_user({ id, name, token, status = 'active' }) {
+    const created = this.next_timestamp();
+    this.users.set(id, {
+      id,
+      name,
+      token,
+      status,
+      created_at: created.stamp,
+      updated_at: created.stamp,
+    });
   }
 
   next_timestamp() {
@@ -116,6 +129,20 @@ class FakeD1Database {
   }
 
   async first(sql, params) {
+    if (sql === "SELECT id, name, status FROM users WHERE token = ? AND status = 'active' LIMIT 1") {
+      const [token] = params;
+      const user = [...this.users.values()].find((entry) => entry.token === token && entry.status === 'active');
+
+      if (!user)
+        return null;
+
+      return {
+        id: user.id,
+        name: user.name,
+        status: user.status,
+      };
+    }
+
     if (sql === 'SELECT * FROM files WHERE id = ?') {
       const [id] = params;
       return clone_file(this.files.get(id));
@@ -208,9 +235,11 @@ async function list_files(app, env, token) {
 
 test('uploads are isolated by authenticated owner_id', async () => {
   const app = build_app();
+  const database = new FakeD1Database();
+  database.seed_user({ id: 1, name: 'alpha', token: 'token-user-1' });
+  database.seed_user({ id: 2, name: 'beta', token: 'token-user-2' });
   const env = {
-    API_TOKENS_JSON: JSON.stringify({ 1: 'token-user-1', 2: 'token-user-2' }),
-    FILE_DB: new FakeD1Database(),
+    FILE_DB: database,
     FILE_BUCKET: new FakeR2Bucket(),
     LOG_LEVEL: 'error',
     ENABLE_STRUCTURED_LOGGING: 'false',
@@ -241,19 +270,32 @@ test('uploads are isolated by authenticated owner_id', async () => {
   assert.equal(metadata_response.status, 403);
 });
 
-test('legacy API_TOKEN still maps writes to owner_id 1', async () => {
+test('disabled users cannot upload files', async () => {
   const app = build_app();
+  const database = new FakeD1Database();
+  database.seed_user({ id: 7, name: 'disabled-user', token: 'disabled-token', status: 'disabled' });
   const env = {
-    API_TOKEN: 'legacy-token',
-    FILE_DB: new FakeD1Database(),
+    FILE_DB: database,
     FILE_BUCKET: new FakeR2Bucket(),
     LOG_LEVEL: 'error',
     ENABLE_STRUCTURED_LOGGING: 'false',
   };
 
-  const file = await upload_file(app, env, 'legacy-token', 'legacy.txt', 'legacy');
-  assert.equal(file.owner_id, 1);
+  const response = await app.fetch(
+    new Request('http://local.test/files?access_level=private', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer disabled-token',
+        'content-type': 'text/plain',
+        'x-filename': 'disabled.txt',
+      },
+      body: 'disabled',
+    }),
+    env
+  );
 
-  const files = await list_files(app, env, 'legacy-token');
-  assert.deepEqual(files.map((item) => item.id), [file.id]);
+  assert.equal(response.status, 401);
+  const payload = await response.json();
+  assert.equal(payload.code, 'INVALID_TOKEN');
+  assert.equal(database.files.size, 0);
 });

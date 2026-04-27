@@ -5,7 +5,6 @@
   "compatibility_date": "2026-04-20",
 
   "vars": {
-    "API_TOKEN": "__API_TOKEN__",
     "ALLOWED_ORIGINS": "__ALLOWED_ORIGINS__",
     "LOG_LEVEL": "__LOG_LEVEL__",
     "ENABLE_STRUCTURED_LOGGING": "__ENABLE_STRUCTURED_LOGGING__",
