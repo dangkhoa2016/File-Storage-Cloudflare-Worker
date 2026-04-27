@@ -22,3 +22,9 @@ ENABLE_STRUCTURED_LOGGING=true
 
 # Maximum accepted upload size in bytes. 10485760 = 10 MiB.
 MAX_UPLOAD_SIZE_BYTES=10485760
+
+# Set DEBUG_SQL=true to print every SQL statement + bound parameters (d1_metadata.js).
+DEBUG_SQL=true
+
+# Set DEBUG_D1=true to print every D1 content adapter operation (d1_content.js).
+DEBUG_D1=true

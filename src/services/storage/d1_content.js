@@ -7,14 +7,22 @@
 //   - D1 row size ≈ 1 MB. Not suited for large files.
 //   - Range requests are not supported (full content is always returned).
 
-import { emit_log } from '../../lib/logger.js';
+import { is_debug_d1, is_debug_sql } from '../../config/debug.js';
 
 const ADAPTER_NAME = 'd1';
 
-// Emits a debug-level structured log entry (no-op in non-debug environments
-// because console.debug is filtered out by the Cloudflare runtime by default).
-function log_debug_d1(event, fields = {}) {
-  emit_log({ adapter: ADAPTER_NAME, event, ...fields }, { log_level: 'debug' });
+function log_d1(env, event, fields = {}) {
+  if (!is_debug_d1(env)) return;
+  const parts = ['[D1]', event];
+  const extras = Object.entries(fields).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ');
+  if (extras) parts.push(extras);
+  console.log(parts.join(' '));
+}
+
+function log_sql(env, sql, params = []) {
+  if (!is_debug_sql(env)) return;
+  console.log('[SQL]', sql.replace(/\s+/g, ' ').trim());
+  if (params.length) console.log('[SQL params]', params);
 }
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -43,7 +51,7 @@ async function upload(env, _config, file_id, stream, meta) {
   const content_type = meta?.content_type ?? 'application/octet-stream';
   const is_text = content_type.startsWith('text/') || content_type === 'application/json';
 
-  log_debug_d1('upload.start', { file_id, content_type, is_text });
+  log_d1(env, 'upload.start', { file_id, content_type, is_text });
 
   const buffer = await new Response(stream).arrayBuffer();
 
@@ -55,13 +63,13 @@ async function upload(env, _config, file_id, stream, meta) {
     stored_content = btoa(String.fromCharCode(...new Uint8Array(buffer)));
   }
 
-  log_debug_d1('upload.storing', { file_id, stored_bytes: stored_content.length });
+  log_d1(env, 'upload.storing', { file_id, stored_bytes: stored_content.length });
 
-  await env.FILE_DB.prepare(
-    'INSERT OR REPLACE INTO file_contents (file_id, content) VALUES (?, ?)'
-  ).bind(file_id, stored_content).run();
+  const upload_sql = 'INSERT OR REPLACE INTO file_contents (file_id, content) VALUES (?, ?)';
+  log_sql(env, upload_sql, [file_id, `<${stored_content.length} chars>`]);
+  await env.FILE_DB.prepare(upload_sql).bind(file_id, stored_content).run();
 
-  log_debug_d1('upload.complete', { file_id });
+  log_d1(env, 'upload.complete', { file_id });
 
   // external_id = file_id — the content is located by the file's own ID.
   return { external_id: file_id };
@@ -72,19 +80,19 @@ async function upload(env, _config, file_id, stream, meta) {
 // Fetches the stored content and returns a streamable object.
 // `range_header` is intentionally ignored — Range is not supported for D1 content.
 async function get_object(env, _config, external_id, _range_header) {
-  log_debug_d1('get_object.start', { external_id });
+  log_d1(env, 'get_object.start', { external_id });
 
-  const row = await env.FILE_DB.prepare(
-    'SELECT content FROM file_contents WHERE file_id = ?'
-  ).bind(external_id).first();
+  const select_sql = 'SELECT content FROM file_contents WHERE file_id = ?';
+  log_sql(env, select_sql, [external_id]);
+  const row = await env.FILE_DB.prepare(select_sql).bind(external_id).first();
 
   if (!row) {
-    log_debug_d1('get_object.not_found', { external_id });
+    log_d1(env, 'get_object.not_found', { external_id });
     return null;
   }
 
   const bytes = new TextEncoder().encode(row.content);
-  log_debug_d1('get_object.found', { external_id, size: bytes.byteLength });
+  log_d1(env, 'get_object.found', { external_id, size: bytes.byteLength });
 
   return {
     body: new Response(bytes).body,
@@ -97,13 +105,13 @@ async function get_object(env, _config, external_id, _range_header) {
 // ── Delete ────────────────────────────────────────────────────────────────────
 
 async function delete_object(env, _config, external_id) {
-  log_debug_d1('delete_object.start', { external_id });
+  log_d1(env, 'delete_object.start', { external_id });
 
-  await env.FILE_DB.prepare(
-    'DELETE FROM file_contents WHERE file_id = ?'
-  ).bind(external_id).run();
+  const delete_sql = 'DELETE FROM file_contents WHERE file_id = ?';
+  log_sql(env, delete_sql, [external_id]);
+  await env.FILE_DB.prepare(delete_sql).bind(external_id).run();
 
-  log_debug_d1('delete_object.complete', { external_id });
+  log_d1(env, 'delete_object.complete', { external_id });
 }
 
 export default {
