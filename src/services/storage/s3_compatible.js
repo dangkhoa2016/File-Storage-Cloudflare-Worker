@@ -5,6 +5,7 @@
 
 import { pick, check_required, make_object_key } from './base.js';
 import { sign_aws_request, get_amz_dates, EMPTY_PAYLOAD_HASH } from './aws_sigv4.js';
+import { is_debug_s3 } from '../../config/debug.js';
 
 const CONFIG_KEYS = ['access_key_id', 'secret_access_key', 'region', 'bucket_name', 'endpoint_url'];
 const REQUIRED_FIELDS = ['access_key_id', 'secret_access_key', 'region', 'bucket_name'];
@@ -94,6 +95,28 @@ function parse_request_target_from_url(raw_url) {
 
 function is_redirect_status(status) {
   return status === 301 || status === 307 || status === 308;
+}
+
+function summarize_config(config = {}) {
+  return {
+    access_key_id_present: Boolean(config.access_key_id),
+    secret_access_key_present: Boolean(config.secret_access_key),
+    region: config.region ?? null,
+    bucket_name: config.bucket_name ?? null,
+    endpoint_url: config.endpoint_url ?? null,
+  };
+}
+
+function log_s3(env, adapter_name, event, fields = {}) {
+  if (!is_debug_s3(env)) return;
+
+  const parts = [`[${adapter_name}]`, event];
+  const extras = Object.entries(fields)
+    .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+    .join(' ');
+
+  if (extras) parts.push(extras);
+  console.log(parts.join(' '));
 }
 
 class S3CompatibleStorageAdapter {
@@ -282,6 +305,16 @@ class S3CompatibleStorageAdapter {
     if (content_length != null)
       auth_headers['Content-Length'] = String(content_length);
 
+    log_s3(config._debug_env, this.name, 'request.send', {
+      method,
+      url: request_target.url,
+      host: request_target.host,
+      path: request_target.path,
+      query_string: request_target.query_string,
+      content_length,
+      payload_hash,
+    });
+
     return fetch(request_target.url, {
       method,
       headers: auth_headers,
@@ -301,6 +334,14 @@ class S3CompatibleStorageAdapter {
       ? parse_request_target_from_url(new URL(redirect_location, request_target.url))
       : this.resolve_request_target(retry_config, bucket, key);
 
+    log_s3(config._debug_env, this.name, 'request.redirect', {
+      status: response.status,
+      from: request_target.url,
+      to: retry_target.url,
+      redirect_region,
+      location_present: Boolean(redirect_location),
+    });
+
     return { retry_config, retry_target, redirect_location };
   }
 
@@ -311,9 +352,20 @@ class S3CompatibleStorageAdapter {
       );
     }
 
+    const debug_config = { ...config, _debug_env: _env };
     const object_key = this.make_object_key(file_id);
-    const request_target = this.resolve_request_target(config, config.bucket_name, object_key);
+    const request_target = this.resolve_request_target(debug_config, debug_config.bucket_name, object_key);
     const mime = content_type || 'application/octet-stream';
+
+    log_s3(_env, this.name, 'upload.start', {
+      file_id,
+      object_key,
+      content_type: mime,
+      size,
+      checksum_present: Boolean(checksum),
+      config: summarize_config(debug_config),
+      request_target: request_target.url,
+    });
 
     const signing_headers = {
       'content-type': mime,
@@ -327,18 +379,20 @@ class S3CompatibleStorageAdapter {
     if (stream && typeof stream.tee === 'function')
       [primary_stream, retry_stream] = stream.tee();
 
-    let response = await this.send_signed_request('PUT', request_target, config, {
+    let response = await this.send_signed_request('PUT', request_target, debug_config, {
       payload_hash: 'UNSIGNED-PAYLOAD',
       signing_headers,
       body: primary_stream,
       content_length: size,
     });
 
+    log_s3(_env, this.name, 'upload.response', { file_id, status: response.status, request_target: request_target.url });
+
     const redirect_retry = this.resolve_redirect_retry(
       response,
       request_target,
-      config,
-      config.bucket_name,
+      debug_config,
+      debug_config.bucket_name,
       object_key
     );
 
@@ -357,11 +411,17 @@ class S3CompatibleStorageAdapter {
         host: retry_target.host,
       };
 
-      response = await this.send_signed_request('PUT', retry_target, retry_config, {
+      response = await this.send_signed_request('PUT', retry_target, { ...retry_config, _debug_env: _env }, {
         payload_hash: 'UNSIGNED-PAYLOAD',
         signing_headers: retry_headers,
         body: retry_stream,
         content_length: size,
+      });
+
+      log_s3(_env, this.name, 'upload.retry_response', {
+        file_id,
+        status: response.status,
+        request_target: retry_target.url,
       });
     } else if (retry_stream && typeof retry_stream.cancel === 'function') {
       retry_stream.cancel().catch(() => {});
@@ -372,37 +432,61 @@ class S3CompatibleStorageAdapter {
       throw new Error(`[${this.name}] PutObject failed (${response.status}): ${body}`);
     }
 
-    return { external_id: this.make_external_id(config.bucket_name, object_key) };
+    log_s3(_env, this.name, 'upload.complete', {
+      file_id,
+      external_id: this.make_external_id(debug_config.bucket_name, object_key),
+    });
+
+    return { external_id: this.make_external_id(debug_config.bucket_name, object_key) };
   }
 
   async get_object(_env, config, external_id, range_header = null) {
+    const debug_config = { ...config, _debug_env: _env };
     const { bucket, key } = this.parse_external_id(external_id);
-    const request_target = this.resolve_request_target(config, bucket, key);
+    const request_target = this.resolve_request_target(debug_config, bucket, key);
+
+    log_s3(_env, this.name, 'get_object.start', {
+      external_id,
+      range_header,
+      config: summarize_config(debug_config),
+      request_target: request_target.url,
+    });
 
     const signing_headers = {
       'host': request_target.host,
       'x-amz-content-sha256': EMPTY_PAYLOAD_HASH,
     };
     if (range_header) signing_headers.range = range_header;
-    let response = await this.send_signed_request('GET', request_target, config, {
+    let response = await this.send_signed_request('GET', request_target, debug_config, {
       payload_hash: EMPTY_PAYLOAD_HASH,
       signing_headers,
     });
 
-    const redirect_retry = this.resolve_redirect_retry(response, request_target, config, bucket, key);
+    log_s3(_env, this.name, 'get_object.response', { external_id, status: response.status, request_target: request_target.url });
+
+    const redirect_retry = this.resolve_redirect_retry(response, request_target, debug_config, bucket, key);
     if (redirect_retry) {
       const retry_headers = {
         ...signing_headers,
         host: redirect_retry.retry_target.host,
       };
 
-      response = await this.send_signed_request('GET', redirect_retry.retry_target, redirect_retry.retry_config, {
+      response = await this.send_signed_request('GET', redirect_retry.retry_target, { ...redirect_retry.retry_config, _debug_env: _env }, {
         payload_hash: EMPTY_PAYLOAD_HASH,
         signing_headers: retry_headers,
       });
+
+      log_s3(_env, this.name, 'get_object.retry_response', {
+        external_id,
+        status: response.status,
+        request_target: redirect_retry.retry_target.url,
+      });
     }
 
-    if (response.status === 404) return null;
+    if (response.status === 404) {
+      log_s3(_env, this.name, 'get_object.not_found', { external_id });
+      return null;
+    }
 
     if (!response.ok) {
       const body = await response.text().catch(() => '(no response body)');
@@ -410,6 +494,11 @@ class S3CompatibleStorageAdapter {
     }
 
     const content_length = response.headers.get('content-length');
+    log_s3(_env, this.name, 'get_object.complete', {
+      external_id,
+      size: content_length ? Number.parseInt(content_length, 10) : null,
+    });
+
     return {
       body: response.body,
       size: content_length ? Number.parseInt(content_length, 10) : null,
@@ -417,28 +506,43 @@ class S3CompatibleStorageAdapter {
   }
 
   async delete_object(_env, config, external_id) {
+    const debug_config = { ...config, _debug_env: _env };
     const { bucket, key } = this.parse_external_id(external_id);
-    const request_target = this.resolve_request_target(config, bucket, key);
+    const request_target = this.resolve_request_target(debug_config, bucket, key);
+
+    log_s3(_env, this.name, 'delete_object.start', {
+      external_id,
+      config: summarize_config(debug_config),
+      request_target: request_target.url,
+    });
 
     const signing_headers = {
       'host': request_target.host,
       'x-amz-content-sha256': EMPTY_PAYLOAD_HASH,
     };
-    let response = await this.send_signed_request('DELETE', request_target, config, {
+    let response = await this.send_signed_request('DELETE', request_target, debug_config, {
       payload_hash: EMPTY_PAYLOAD_HASH,
       signing_headers,
     });
 
-    const redirect_retry = this.resolve_redirect_retry(response, request_target, config, bucket, key);
+    log_s3(_env, this.name, 'delete_object.response', { external_id, status: response.status, request_target: request_target.url });
+
+    const redirect_retry = this.resolve_redirect_retry(response, request_target, debug_config, bucket, key);
     if (redirect_retry) {
       const retry_headers = {
         ...signing_headers,
         host: redirect_retry.retry_target.host,
       };
 
-      response = await this.send_signed_request('DELETE', redirect_retry.retry_target, redirect_retry.retry_config, {
+      response = await this.send_signed_request('DELETE', redirect_retry.retry_target, { ...redirect_retry.retry_config, _debug_env: _env }, {
         payload_hash: EMPTY_PAYLOAD_HASH,
         signing_headers: retry_headers,
+      });
+
+      log_s3(_env, this.name, 'delete_object.retry_response', {
+        external_id,
+        status: response.status,
+        request_target: redirect_retry.retry_target.url,
       });
     }
 
@@ -446,6 +550,8 @@ class S3CompatibleStorageAdapter {
       const body = await response.text().catch(() => '(no response body)');
       throw new Error(`[${this.name}] DeleteObject failed (${response.status}): ${body}`);
     }
+
+    log_s3(_env, this.name, 'delete_object.complete', { external_id, status: response.status });
   }
 }
 
