@@ -29,6 +29,45 @@ MAX_UPLOAD_SIZE_BYTES=10485760
 # Use a long random string (recommended at least 32 bytes of entropy).
 STORAGE_SETTINGS_MASTER_KEY=replace-with-long-random-master-key
 
+# ── Optional global defaults for S3-compatible providers ─────────────────────
+# Leave these commented out if you want credentials to be supplied per request
+# or loaded from encrypted per-user storage settings.
+#
+# Important:
+# - Env values take priority over request-supplied values.
+# - Use the provider's S3 API endpoint, not dashboard URLs like:
+#   https://console.wasabisys.com/
+#   https://client.tebi.io/
+#   https://console.filebase.com/
+
+# AWS S3 default endpoint: https://s3.<region>.amazonaws.com
+# S3_ACCESS_KEY_ID=replace-with-s3-access-key-id
+# S3_SECRET_ACCESS_KEY=replace-with-s3-secret-access-key
+# S3_REGION=us-east-1
+# S3_BUCKET_NAME=replace-with-s3-bucket-name
+# S3_ENDPOINT_URL=https://s3.us-east-1.amazonaws.com
+
+# Wasabi default endpoint: https://s3.<region>.wasabisys.com
+# WASABI_ACCESS_KEY_ID=replace-with-wasabi-access-key-id
+# WASABI_SECRET_ACCESS_KEY=replace-with-wasabi-secret-access-key
+# WASABI_REGION=ap-southeast-1
+# WASABI_BUCKET_NAME=replace-with-wasabi-bucket-name
+# WASABI_ENDPOINT_URL=https://s3.ap-southeast-1.wasabisys.com
+
+# Tebi default endpoint: https://s3.tebi.io
+# TEBI_ACCESS_KEY_ID=replace-with-tebi-access-key-id
+# TEBI_SECRET_ACCESS_KEY=replace-with-tebi-secret-access-key
+# TEBI_REGION=global
+# TEBI_BUCKET_NAME=replace-with-tebi-bucket-name
+# TEBI_ENDPOINT_URL=https://s3.tebi.io
+
+# Filebase default endpoint: https://s3.filebase.com
+# FILEBASE_ACCESS_KEY_ID=replace-with-filebase-access-key-id
+# FILEBASE_SECRET_ACCESS_KEY=replace-with-filebase-secret-access-key
+# FILEBASE_REGION=us-east-1
+# FILEBASE_BUCKET_NAME=replace-with-filebase-bucket-name
+# FILEBASE_ENDPOINT_URL=https://s3.filebase.com
+
 # Set DEBUG_SQL=true to print every SQL statement + bound parameters (d1_metadata.js).
 DEBUG_SQL=true
 

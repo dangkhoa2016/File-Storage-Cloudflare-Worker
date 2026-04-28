@@ -242,6 +242,7 @@ class FakeCredentialAdapter {
       secret_access_key: c.req.header('x-s3-secret-access-key') ?? null,
       region: c.req.header('x-s3-region') ?? null,
       bucket_name: c.req.header('x-s3-bucket-name') ?? null,
+      endpoint_url: c.req.header('x-s3-endpoint-url') ?? null,
     };
   }
 
@@ -250,9 +251,8 @@ class FakeCredentialAdapter {
   }
 
   validate_config(config) {
-    const missing = Object.entries(config)
-      .filter(([, value]) => !value)
-      .map(([field]) => field);
+    const missing = ['access_key_id', 'secret_access_key', 'region', 'bucket_name']
+      .filter((field) => !config[field]);
 
     return missing.length > 0
       ? { valid: false, missing }
@@ -418,6 +418,7 @@ test('stored provider credentials are reused for download without resending head
           'x-s3-secret-access-key': 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
           'x-s3-region': 'us-east-1',
           'x-s3-bucket-name': 'fake-bucket',
+          'x-s3-endpoint-url': 'https://storage.example.com/custom-api',
         },
         body: 'hello persisted credentials',
       }),
@@ -453,6 +454,7 @@ test('stored provider credentials are reused for download without resending head
     assert.equal(fake_s3_adapter.download_calls.length, 1);
     assert.equal(fake_s3_adapter.download_calls[0].config.bucket_name, 'fake-bucket');
     assert.equal(fake_s3_adapter.download_calls[0].config.region, 'us-east-1');
+    assert.equal(fake_s3_adapter.download_calls[0].config.endpoint_url, 'https://storage.example.com/custom-api');
 
     const delete_response = await app.fetch(
       new Request(`http://local.test/files/${upload_payload.data.id}`, {
@@ -468,6 +470,7 @@ test('stored provider credentials are reused for download without resending head
     assert.equal(fake_s3_adapter.delete_calls.length, 1);
     assert.equal(fake_s3_adapter.delete_calls[0].config.bucket_name, 'fake-bucket');
     assert.equal(fake_s3_adapter.delete_calls[0].config.region, 'us-east-1');
+    assert.equal(fake_s3_adapter.delete_calls[0].config.endpoint_url, 'https://storage.example.com/custom-api');
   } finally {
     ADAPTERS.s3 = original_s3_adapter;
   }

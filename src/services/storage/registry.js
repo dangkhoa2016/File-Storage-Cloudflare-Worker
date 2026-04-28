@@ -4,6 +4,9 @@
 
 import r2 from './r2.js';
 import s3 from './s3.js';
+import wasabi from './wasabi.js';
+import tebi from './tebi.js';
+import filebase from './filebase.js';
 import backblaze from './backblaze.js';
 import uploadcare from './uploadcare.js';
 import kv from './kv.js';
@@ -13,6 +16,9 @@ import d1_content from './d1_content.js';
 const ADAPTERS = {
   r2,
   s3,
+  wasabi,
+  tebi,
+  filebase,
   backblaze,
   uploadcare,
   kv,
@@ -44,6 +50,6 @@ function get_storage_type(c, form_data = null) {
 }
 
 // Fully-implemented adapters (not stubs). Attempting to use others → 501.
-const IMPLEMENTED = new Set(['r2', 's3', 'backblaze', 'd1', 'kv']);
+const IMPLEMENTED = new Set(['r2', 's3', 'wasabi', 'tebi', 'filebase', 'backblaze', 'd1', 'kv']);
 
 export { get_adapter, get_storage_type, IMPLEMENTED, ADAPTERS };

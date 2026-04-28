@@ -11,7 +11,7 @@ import { send_error } from '../lib/errors.js';
 import { log_debug } from '../lib/logger.js';
 import { require_auth, optional_auth } from '../lib/auth.js';
 import { create_rate_limit_middleware } from '../lib/rate_limit.js';
-import { get_adapter, get_storage_type, IMPLEMENTED } from '../services/storage/registry.js';
+import { get_adapter, get_storage_type, IMPLEMENTED, ADAPTERS } from '../services/storage/registry.js';
 import {
   get_user_storage_settings,
   merge_storage_config,
@@ -188,11 +188,11 @@ async function handle_upload(c) {
 
   if (!adapter)
     return send_error(c, 400, 'UNSUPPORTED_STORAGE_TYPE',
-      `Unsupported storage type "${storage_type}". Supported: ${Object.keys(IMPLEMENTED).join(', ')} (and stubs: s3, backblaze, uploadcare, kv).`);
+      `Unsupported storage type "${storage_type}". Supported: ${Object.keys(ADAPTERS).join(', ')}.`);
 
   if (!IMPLEMENTED.has(storage_type))
     return send_error(c, 501, 'NOT_IMPLEMENTED',
-      `Storage type "${storage_type}" is not yet implemented. Currently available: r2.`);
+      `Storage type "${storage_type}" is not yet implemented. Currently available: ${[...IMPLEMENTED].join(', ')}.`);
 
   // ── 3. Validate adapter config (binding + credentials) ───────────────────
   const binding_check = adapter.validate_binding(c.env);
