@@ -196,6 +196,22 @@ class FakeD1Database {
       return { results };
     }
 
+    if (sql === `SELECT * FROM files WHERE name = ? AND access_level = 'public' AND status = 'ready' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?`) {
+      const [name, limit] = params;
+      const results = [...this.files.values()]
+        .filter((file) => (
+          file.name === name
+          && file.access_level === 'public'
+          && file.status === 'ready'
+          && file.deleted_at === null
+        ))
+        .sort((left, right) => right._created_index - left._created_index)
+        .slice(0, limit)
+        .map((file) => clone_file(file));
+
+      return { results };
+    }
+
     throw new Error(`Unsupported all SQL in test fake: ${sql}`);
   }
 }
@@ -290,9 +306,9 @@ class FakeCredentialAdapter {
   }
 }
 
-async function upload_file(app, env, token, filename, body) {
+async function upload_file(app, env, token, filename, body, access_level = 'private') {
   const response = await app.fetch(
-    new Request('http://local.test/files?access_level=private', {
+    new Request(`http://local.test/files?access_level=${access_level}`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
@@ -308,6 +324,65 @@ async function upload_file(app, env, token, filename, body) {
   const payload = await response.json();
   return payload.data;
 }
+
+test('public files can be streamed by filename without breaking metadata lookup by id', async () => {
+  const app = build_app();
+  const database = new FakeD1Database();
+  database.seed_user({ id: 21, name: 'public-owner', token: 'token-public-owner' });
+  const env = {
+    FILE_DB: database,
+    FILE_BUCKET: new FakeR2Bucket(),
+    LOG_LEVEL: 'error',
+    ENABLE_STRUCTURED_LOGGING: 'false',
+  };
+
+  const uploaded_file = await upload_file(app, env, 'token-public-owner', 'test.txt', 'public body', 'public');
+
+  const public_response = await app.fetch(
+    new Request('http://local.test/files/test.txt', { method: 'GET' }),
+    env
+  );
+
+  assert.equal(public_response.status, 200);
+  assert.equal(await public_response.text(), 'public body');
+  assert.equal(public_response.headers.get('content-disposition'), 'inline; filename="test.txt"');
+  assert.equal(public_response.headers.get('cache-control'), 'public, max-age=3600');
+
+  const metadata_response = await app.fetch(
+    new Request(`http://local.test/files/${uploaded_file.id}`, { method: 'GET' }),
+    env
+  );
+
+  assert.equal(metadata_response.status, 200);
+  const metadata_payload = await metadata_response.json();
+  assert.equal(metadata_payload.data.id, uploaded_file.id);
+  assert.equal(metadata_payload.data.name, 'test.txt');
+});
+
+test('public filename route rejects ambiguous duplicate names', async () => {
+  const app = build_app();
+  const database = new FakeD1Database();
+  database.seed_user({ id: 31, name: 'alpha', token: 'token-alpha' });
+  database.seed_user({ id: 32, name: 'beta', token: 'token-beta' });
+  const env = {
+    FILE_DB: database,
+    FILE_BUCKET: new FakeR2Bucket(),
+    LOG_LEVEL: 'error',
+    ENABLE_STRUCTURED_LOGGING: 'false',
+  };
+
+  await upload_file(app, env, 'token-alpha', 'shared.txt', 'first body', 'public');
+  await upload_file(app, env, 'token-beta', 'shared.txt', 'second body', 'public');
+
+  const response = await app.fetch(
+    new Request('http://local.test/files/shared.txt', { method: 'GET' }),
+    env
+  );
+
+  assert.equal(response.status, 409);
+  const payload = await response.json();
+  assert.equal(payload.code, 'PUBLIC_FILE_NAME_AMBIGUOUS');
+});
 
 async function list_files(app, env, token) {
   const response = await app.fetch(

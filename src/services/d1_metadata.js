@@ -50,6 +50,21 @@ async function get_active_file(env, db, id) {
   return result ?? null;
 }
 
+// Lists active public files by exact filename.
+// Caller is responsible for handling ambiguous matches because filenames are not unique.
+async function list_active_public_files_by_name(env, db, name, { limit = 2 } = {}) {
+  const sql = `SELECT * FROM files
+    WHERE name = ?
+      AND access_level = 'public'
+      AND status = 'ready'
+      AND deleted_at IS NULL
+    ORDER BY created_at DESC
+    LIMIT ?`;
+  log_sql(env, sql, [name, limit]);
+  const results = await db.prepare(sql).bind(name, limit).all();
+  return results.results ?? [];
+}
+
 // Updates file status and optionally sets external_id + updated_at.
 // status: 'ready' | 'deleted' | 'pending'
 async function update_file_status(env, db, id, status, external_id = null) {
@@ -91,6 +106,7 @@ export {
   create_file_record,
   get_file,
   get_active_file,
+  list_active_public_files_by_name,
   update_file_status,
   soft_delete_file,
   list_files_for_owner,

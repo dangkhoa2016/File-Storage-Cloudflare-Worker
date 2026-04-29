@@ -2,7 +2,8 @@
 //
 // POST   /files               — Upload a file (multipart/form-data or octet-stream).
 // GET    /files               — List files owned by the authenticated user.
-// GET    /files/:id           — Get file metadata.
+// GET    /files/:id           — Get file metadata by UUID.
+// GET    /files/:name         — Stream a uniquely named public file inline.
 // GET    /files/:id/content   — Stream file content inline. Range header supported.
 // GET    /files/:id/download  — Download file as attachment. Range header supported.
 // DELETE /files/:id           — Soft-delete a file.
@@ -20,11 +21,18 @@ import {
 import {
   create_file_record,
   get_active_file,
+  list_active_public_files_by_name,
   update_file_status,
   soft_delete_file,
   list_files_for_owner,
   delete_file_record
 } from '../services/d1_metadata.js';
+
+const UUID_PARAM_PATTERN = '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}';
+const FILE_ID_ROUTE = `/files/:id{${UUID_PARAM_PATTERN}}`;
+const FILE_CONTENT_ROUTE = `${FILE_ID_ROUTE}/content`;
+const FILE_DOWNLOAD_ROUTE = `${FILE_ID_ROUTE}/download`;
+const PUBLIC_FILE_NAME_ROUTE = '/files/:name{[^/]+}';
 
 function adapter_supports_user_settings(adapter) {
   return typeof adapter?.extract_request_config === 'function';
@@ -290,24 +298,7 @@ async function handle_get_metadata(c) {
   return c.json({ data: file });
 }
 
-// GET /files/:id/content and GET /files/:id/download
-async function handle_file_content(c, disposition) {
-  const db = c.env?.FILE_DB;
-  const id = c.req.param('id');
-  const owner_id = c.get('owner_id');
-
-  if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
-
-  const file = await get_active_file(c.env, db, id);
-  if (!file || file.status !== 'ready')
-    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
-
-  log_debug(c, 'download.file_found', { file_id: id, storage_type: file.storage_type, access_level: file.access_level });
-
-  if (file.access_level === 'private' && file.owner_id !== owner_id)
-    return send_error(c, 403, 'ACCESS_DENIED', 'Invalid access token or insufficient permissions to download this file.');
-
+async function build_file_content_response(c, db, file, disposition) {
   // Resolve the adapter that was used when the file was uploaded.
   const adapter = get_adapter(file.storage_type);
   if (!adapter)
@@ -332,7 +323,7 @@ async function handle_file_content(c, disposition) {
       'Storage provider credentials are not configured for download.', config_check.missing);
 
   const range_header = c.req.header('range') ?? null;
-  log_debug(c, 'download.fetching_object', { file_id: id, range: range_header ?? 'none' });
+  log_debug(c, 'download.fetching_object', { file_id: file.id, range: range_header ?? 'none' });
   const storage_object = await adapter.get_object(c.env, provider_config, file.external_id, range_header);
 
   if (!storage_object)
@@ -353,6 +344,55 @@ async function handle_file_content(c, disposition) {
 
   headers.set('Cache-Control', file.access_level === 'public' ? 'public, max-age=3600' : 'no-store');
   return new Response(storage_object.body, { status: 200, headers });
+}
+
+// GET /files/:id/content and GET /files/:id/download
+async function handle_file_content(c, disposition) {
+  const db = c.env?.FILE_DB;
+  const id = c.req.param('id');
+  const owner_id = c.get('owner_id');
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  const file = await get_active_file(c.env, db, id);
+  if (!file || file.status !== 'ready')
+    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+
+  log_debug(c, 'download.file_found', { file_id: id, storage_type: file.storage_type, access_level: file.access_level });
+
+  if (file.access_level === 'private' && file.owner_id !== owner_id)
+    return send_error(c, 403, 'ACCESS_DENIED', 'Invalid access token or insufficient permissions to download this file.');
+
+  return build_file_content_response(c, db, file, disposition);
+}
+
+async function handle_public_file_by_name(c) {
+  const db = c.env?.FILE_DB;
+  const requested_name = c.req.param('name');
+  const file_name = sanitize_filename(requested_name);
+
+  if (!db)
+    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+
+  if (!requested_name || file_name !== requested_name)
+    return send_error(c, 400, 'INVALID_FILE_NAME', 'Invalid file name.');
+
+  const matches = await list_active_public_files_by_name(c.env, db, file_name, { limit: 2 });
+  if (matches.length === 0)
+    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+
+  if (matches.length > 1)
+    return send_error(c, 409, 'PUBLIC_FILE_NAME_AMBIGUOUS', 'More than one public file uses this name. Use the file id route instead.');
+
+  const [file] = matches;
+  log_debug(c, 'download.file_found_by_name', {
+    file_name,
+    file_id: file.id,
+    storage_type: file.storage_type,
+  });
+
+  return build_file_content_response(c, db, file, 'inline');
 }
 
 async function handle_inline_content(c) {
@@ -419,14 +459,17 @@ function register_file_routes(app) {
   // Authenticated write routes.
   app.post('/files', require_auth, upload_limiter, handle_upload);
   app.get('/files', require_auth, handle_list);
-  app.delete('/files/:id', require_auth, handle_delete);
+  app.delete(FILE_ID_ROUTE, require_auth, handle_delete);
 
   // GET metadata — optional auth (owner sees private, anyone sees public).
-  app.get('/files/:id', optional_auth, handle_get_metadata);
+  app.get(FILE_ID_ROUTE, optional_auth, handle_get_metadata);
+
+  // Public file lookup by exact filename.
+  app.get(PUBLIC_FILE_NAME_ROUTE, optional_auth, download_limiter, handle_public_file_by_name);
 
   // File content routes — optional auth + dedicated rate limiter.
-  app.get('/files/:id/content', optional_auth, download_limiter, handle_inline_content);
-  app.get('/files/:id/download', optional_auth, download_limiter, handle_download);
+  app.get(FILE_CONTENT_ROUTE, optional_auth, download_limiter, handle_inline_content);
+  app.get(FILE_DOWNLOAD_ROUTE, optional_auth, download_limiter, handle_download);
 }
 
 export { register_file_routes };
