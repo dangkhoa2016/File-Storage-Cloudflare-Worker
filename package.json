@@ -24,7 +24,6 @@
     "db:seed:dev:remote": "wrangler d1 execute file-storage-d1-db-dev --config wrangler.dev.jsonc --remote --file seeds/0001_users.sql",
     "db:seed:staging:remote": "node deploy.js --env staging --render-only && wrangler d1 execute file-storage-d1-db-staging --config wrangler.staging.jsonc --remote --file seeds/0001_users.sql",
     "db:seed:prod:remote": "node deploy.js --env prod --render-only && wrangler d1 execute file-storage-d1-db --config wrangler.prod.jsonc --remote --file seeds/0001_users.sql",
-    
     "lint": "eslint .",
     "test": "node --test"
   },
@@ -32,7 +31,8 @@
     "node": ">=20"
   },
   "dependencies": {
-    "hono": "^4.12.14"
+    "hono": "^4.12.14",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
