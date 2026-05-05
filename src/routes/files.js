@@ -8,6 +8,7 @@
 // GET    /files/:id/download  — Download file as attachment. Range header supported.
 // DELETE /files/:id           — Soft-delete a file.
 
+import { z } from 'zod';
 import { send_error } from '../lib/errors.js';
 import { log_debug } from '../lib/logger.js';
 import { require_auth, optional_auth } from '../lib/auth.js';
@@ -33,6 +34,11 @@ const FILE_ID_ROUTE = `/files/:id{${UUID_PARAM_PATTERN}}`;
 const FILE_CONTENT_ROUTE = `${FILE_ID_ROUTE}/content`;
 const FILE_DOWNLOAD_ROUTE = `${FILE_ID_ROUTE}/download`;
 const PUBLIC_FILE_NAME_ROUTE = '/files/:name{[^/]+}';
+
+const upload_query_schema = z.object({
+  access_level: z.enum(['public', 'private']).default('private'),
+  storage_type: z.string().optional(),
+});
 
 function adapter_supports_user_settings(adapter) {
   return typeof adapter?.extract_request_config === 'function';
@@ -146,6 +152,17 @@ async function handle_upload(c) {
   if (!db)
     return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
 
+  // Validate query parameters
+  const query_parse = upload_query_schema.safeParse({
+    access_level: c.req.query('access_level'),
+    storage_type: c.req.query('storage_type'),
+  });
+
+  if (!query_parse.success) {
+    return send_error(c, 400, 'INVALID_QUERY', 'Invalid query parameters.', query_parse.error.errors.map(e => e.message));
+  }
+
+  const { access_level } = query_parse.data;
   const content_type_header = c.req.header('content-type') ?? '';
   const max_size = config?.max_upload_size_bytes ?? 10 * 1024 * 1024;
 
@@ -222,7 +239,6 @@ async function handle_upload(c) {
       'Missing required provider configuration.', config_check.missing);
 
   // ── 4. Insert pending record into D1 ─────────────────────────────────────
-  const access_level = c.req.query('access_level') === 'public' ? 'public' : 'private';
   const file_id  = crypto.randomUUID();
   const extension = get_extension(filename);
 
