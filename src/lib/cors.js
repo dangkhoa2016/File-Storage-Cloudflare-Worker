@@ -1,6 +1,6 @@
 // CORS middleware — reads allowed origins from config set by the config middleware.
 
-import { send_error } from './errors.js';
+import { send_error, ERROR_CODES as EC } from './errors.js';
 
 const CORS_METHODS = 'GET, POST, DELETE, OPTIONS';
 const CORS_HEADERS = 'Content-Type, Accept, Authorization, X-Requested-With, Cache-Control, Pragma, Priority';
@@ -28,7 +28,7 @@ async function cors_middleware(c, next) {
   const config = c.get('config');
   const allowed = config ? config.is_origin_allowed(origin) : true;
   if (!allowed) {
-    return send_error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin not allowed.');
+    return send_error(c, 403, EC.ORIGIN_NOT_ALLOWED, 'Origin not allowed.');
   }
 
   // Preflight

@@ -6,7 +6,7 @@ import { get_runtime_config } from './config/env.js';
 import { security_headers_middleware } from './lib/security_headers.js';
 import { logger_middleware } from './lib/logger.js';
 import { cors_middleware } from './lib/cors.js';
-import { send_error } from './lib/errors.js';
+import { send_error, ERROR_CODES as EC } from './lib/errors.js';
 import { register_health_routes } from './routes/health.js';
 import { register_file_routes } from './routes/files.js';
 
@@ -32,7 +32,7 @@ function build_app({ config: injected_config } = {}) {
   register_health_routes(app);
   register_file_routes(app);
 
-  app.notFound((c) => send_error(c, 404, 'ROUTE_NOT_FOUND', '404 Route not found.'));
+  app.notFound((c) => send_error(c, 404, EC.ROUTE_NOT_FOUND, '404 Route not found.'));
 
   app.onError((error, c) => {
     console.error('Unhandled error', { message: error.message, code: error.code });

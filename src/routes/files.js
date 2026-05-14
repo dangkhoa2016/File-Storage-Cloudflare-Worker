@@ -9,7 +9,7 @@
 // DELETE /files/:id           — Soft-delete a file.
 
 import { z } from 'zod';
-import { send_error } from '../lib/errors.js';
+import { send_error, ERROR_CODES as EC } from '../lib/errors.js';
 import { log_debug } from '../lib/logger.js';
 import { require_auth, optional_auth } from '../lib/auth.js';
 import { create_rate_limit_middleware } from '../lib/rate_limit.js';
@@ -59,7 +59,7 @@ const list_query_schema = z.object({
 function validation_error_response(parse_result, type = 'request') {
   const messages = parse_result.error.issues.map(e => e.message);
   return {
-    code: type === 'query' ? 'INVALID_QUERY' : 'INVALID_BODY',
+    code: type === 'query' ? EC.INVALID_QUERY : EC.INVALID_BODY,
     message: type === 'query'
       ? 'Invalid query parameters.'
       : `Invalid ${type} data.`,
@@ -188,7 +188,7 @@ async function handle_upload(c) {
   const owner_id = c.get('owner_id');
 
   if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+    return send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is not configured.');
 
   // Validate query parameters
   const query_validation = validate_with_schema(upload_query_schema, {
@@ -211,15 +211,15 @@ async function handle_upload(c) {
     try {
       form_data = await c.req.formData();
     } catch {
-      return send_error(c, 400, 'INVALID_BODY', 'Failed to parse multipart/form-data body.');
+      return send_error(c, 400, EC.INVALID_BODY, 'Failed to parse multipart/form-data body.');
     }
 
     const file_entry = form_data.get('file');
     if (!file_entry || typeof file_entry === 'string')
-      return send_error(c, 400, 'MISSING_FILE', 'A "file" field is required in the form data.');
+      return send_error(c, 400, EC.MISSING_FILE, 'A "file" field is required in the form data.');
 
     if (!(file_entry instanceof File))
-      return send_error(c, 400, 'INVALID_FILE', 'The "file" field must contain a valid file.');
+      return send_error(c, 400, EC.INVALID_FILE, 'The "file" field must contain a valid file.');
 
     // Validate non-file form fields with Zod
     const form_validation = validate_with_schema(multipart_form_schema, {
@@ -238,7 +238,7 @@ async function handle_upload(c) {
     checksum      = form_validation.data.checksum;
 
     if (declared_size > max_size)
-      return send_error(c, 413, 'FILE_TOO_LARGE', `File exceeds maximum allowed size of ${max_size} bytes.`);
+      return send_error(c, 413, EC.FILE_TOO_LARGE, `File exceeds maximum allowed size of ${max_size} bytes.`);
   } else {
     // Validate octet-stream headers with Zod
     const headers_validation = validate_with_schema(octet_stream_headers_schema, {
@@ -254,7 +254,7 @@ async function handle_upload(c) {
     const content_length = Number.parseInt(c.req.header('content-length') ?? '0', 10);
 
     if (Number.isFinite(content_length) && content_length > max_size)
-      return send_error(c, 413, 'FILE_TOO_LARGE', `File exceeds maximum allowed size of ${max_size} bytes.`);
+      return send_error(c, 413, EC.FILE_TOO_LARGE, `File exceeds maximum allowed size of ${max_size} bytes.`);
 
     filename      = sanitize_filename(headers_validation.data['x-filename'] || 'upload');
     content_type  = content_type_header || 'application/octet-stream';
@@ -263,7 +263,7 @@ async function handle_upload(c) {
     checksum      = headers_validation.data['x-checksum'];
 
     if (!stream)
-      return send_error(c, 400, 'MISSING_BODY', 'Request body is required for octet-stream upload.');
+      return send_error(c, 400, EC.MISSING_BODY, 'Request body is required for octet-stream upload.');
   }
 
   // ── 2. Resolve adapter ────────────────────────────────────────────────────
@@ -274,18 +274,18 @@ async function handle_upload(c) {
   log_debug(c, 'upload.adapter_resolved', { adapter_name: adapter ? adapter.name : null });
 
   if (!adapter)
-    return send_error(c, 400, 'UNSUPPORTED_STORAGE_TYPE',
+    return send_error(c, 400, EC.UNSUPPORTED_STORAGE_TYPE,
       `Unsupported storage type "${storage_type}". Supported: ${Object.keys(ADAPTERS).join(', ')}.`);
 
   if (!IMPLEMENTED.has(storage_type))
-    return send_error(c, 501, 'NOT_IMPLEMENTED',
+    return send_error(c, 501, EC.NOT_IMPLEMENTED,
       `Storage type "${storage_type}" is not yet implemented. Currently available: ${[...IMPLEMENTED].join(', ')}.`);
 
   // ── 3. Validate adapter config (binding + credentials) ───────────────────
   const binding_check = adapter.validate_binding(c.env);
   log_debug(c, 'upload.binding_check', { valid: binding_check.valid, error: binding_check.error ?? null });
   if (!binding_check.valid)
-    return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
+    return send_error(c, 503, EC.STORAGE_NOT_CONFIGURED, binding_check.error);
 
   const { provider_config, config_check, config_source } = await resolve_provider_config(
     c,
@@ -297,7 +297,7 @@ async function handle_upload(c) {
   );
   log_debug(c, 'upload.config_check', { valid: config_check.valid, missing: config_check.missing ?? null, source: config_source });
   if (!config_check.valid)
-    return send_error(c, 400, 'MISSING_PROVIDER_CONFIG',
+    return send_error(c, 400, EC.MISSING_PROVIDER_CONFIG,
       'Missing required provider configuration.', config_check.missing);
 
   // ── 4. Insert pending record into D1 ─────────────────────────────────────
@@ -328,7 +328,7 @@ async function handle_upload(c) {
   } catch (err) {
     await delete_file_record(c.env, db, file_id).catch(() => {});
     console.error('Upload failed', { file_id, storage_type, error: err.message });
-    return send_error(c, 502, 'UPLOAD_FAILED', 'Failed to upload file to storage provider.');
+    return send_error(c, 502, EC.UPLOAD_FAILED, 'Failed to upload file to storage provider.');
   }
   log_debug(c, 'upload.complete', { file_id, storage_type, external_id: upload_result.external_id });
 
@@ -347,7 +347,7 @@ async function handle_list(c) {
   const owner_id = c.get('owner_id');
 
   if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+    return send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is not configured.');
 
   const list_validation = validate_with_schema(list_query_schema, {
     limit: c.req.query('limit'),
@@ -371,15 +371,15 @@ async function handle_get_metadata(c) {
   const owner_id = c.get('owner_id');
 
   if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+    return send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is not configured.');
 
   const file = await get_active_file(c.env, db, id);
   if (!file)
-    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+    return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.');
 
   // Private files are only visible to their owner.
   if (file.access_level === 'private' && file.owner_id !== owner_id)
-    return send_error(c, 403, 'ACCESS_DENIED', 'You do not have permission to access this file.');
+    return send_error(c, 403, EC.ACCESS_DENIED, 'You do not have permission to access this file.');
 
   return c.json({ data: file });
 }
@@ -388,11 +388,11 @@ async function build_file_content_response(c, db, file, disposition) {
   // Resolve the adapter that was used when the file was uploaded.
   const adapter = get_adapter(file.storage_type);
   if (!adapter)
-    return send_error(c, 500, 'ADAPTER_NOT_FOUND', `No adapter found for storage type "${file.storage_type}".`);
+    return send_error(c, 500, EC.ADAPTER_NOT_FOUND, `No adapter found for storage type "${file.storage_type}".`);
 
   const binding_check = adapter.validate_binding(c.env);
   if (!binding_check.valid)
-    return send_error(c, 503, 'STORAGE_NOT_CONFIGURED', binding_check.error);
+    return send_error(c, 503, EC.STORAGE_NOT_CONFIGURED, binding_check.error);
 
   // Extract credentials from env/request first, then fall back to the uploader's stored provider config.
   const { provider_config, config_check, config_source } = await resolve_provider_config(
@@ -405,7 +405,7 @@ async function build_file_content_response(c, db, file, disposition) {
   );
   log_debug(c, 'download.config_check', { valid: config_check.valid, missing: config_check.missing ?? null, source: config_source });
   if (!config_check.valid)
-    return send_error(c, 503, 'MISSING_PROVIDER_CONFIG',
+    return send_error(c, 503, EC.MISSING_PROVIDER_CONFIG,
       'Storage provider credentials are not configured for download.', config_check.missing);
 
   const range_header = c.req.header('range') ?? null;
@@ -413,7 +413,7 @@ async function build_file_content_response(c, db, file, disposition) {
   const storage_object = await adapter.get_object(c.env, provider_config, file.external_id, range_header);
 
   if (!storage_object)
-    return send_error(c, 404, 'OBJECT_NOT_FOUND', 'File data not found in storage.');
+    return send_error(c, 404, EC.OBJECT_NOT_FOUND, 'File data not found in storage.');
 
   // Build clean response headers — never forward provider-internal headers.
   const headers = new Headers();
@@ -439,16 +439,16 @@ async function handle_file_content(c, disposition) {
   const owner_id = c.get('owner_id');
 
   if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+    return send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is not configured.');
 
   const file = await get_active_file(c.env, db, id);
   if (!file || file.status !== 'ready')
-    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+    return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.');
 
   log_debug(c, 'download.file_found', { file_id: id, storage_type: file.storage_type, access_level: file.access_level });
 
   if (file.access_level === 'private' && file.owner_id !== owner_id)
-    return send_error(c, 403, 'ACCESS_DENIED', 'Invalid access token or insufficient permissions to download this file.');
+    return send_error(c, 403, EC.ACCESS_DENIED, 'Invalid access token or insufficient permissions to download this file.');
 
   return build_file_content_response(c, db, file, disposition);
 }
@@ -459,17 +459,17 @@ async function handle_public_file_by_name(c) {
   const file_name = sanitize_filename(requested_name);
 
   if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+    return send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is not configured.');
 
   if (!requested_name || file_name !== requested_name)
-    return send_error(c, 400, 'INVALID_FILE_NAME', 'Invalid file name.');
+    return send_error(c, 400, EC.INVALID_FILE_NAME, 'Invalid file name.');
 
   const matches = await list_active_public_files_by_name(c.env, db, file_name, { limit: 2 });
   if (matches.length === 0)
-    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+    return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.');
 
   if (matches.length > 1)
-    return send_error(c, 409, 'PUBLIC_FILE_NAME_AMBIGUOUS', 'More than one public file uses this name. Use the file id route instead.');
+    return send_error(c, 409, EC.PUBLIC_FILE_NAME_AMBIGUOUS, 'More than one public file uses this name. Use the file id route instead.');
 
   const [file] = matches;
   log_debug(c, 'download.file_found_by_name', {
@@ -496,16 +496,16 @@ async function handle_delete(c) {
   const owner_id = c.get('owner_id');
 
   if (!db)
-    return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
+    return send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is not configured.');
 
   const file = await get_active_file(c.env, db, id);
   if (!file)
-    return send_error(c, 404, 'FILE_NOT_FOUND', 'File not found.');
+    return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.');
 
   log_debug(c, 'delete.file_found', { file_id: id, storage_type: file.storage_type });
 
   if (file.owner_id !== owner_id)
-    return send_error(c, 403, 'ACCESS_DENIED', 'You do not have permission to delete this file.');
+    return send_error(c, 403, EC.ACCESS_DENIED, 'You do not have permission to delete this file.');
 
   // Soft-delete metadata first so the file is inaccessible even if physical delete fails.
   await soft_delete_file(c.env, db, id);

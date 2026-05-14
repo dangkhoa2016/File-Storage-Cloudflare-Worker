@@ -3,7 +3,7 @@
 // On success: sets c.var.owner_id to the authenticated user id.
 // On failure: returns 401 Unauthorized.
 
-import { send_error } from './errors.js';
+import { send_error, ERROR_CODES as EC } from './errors.js';
 import { log_debug } from './logger.js';
 import { find_active_user_by_token } from '../services/d1_users.js';
 
@@ -24,7 +24,7 @@ async function resolve_authenticated_user(c, provided_token) {
   const db = c.env?.FILE_DB;
 
   if (!db)
-    return { error_response: send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is required for authentication.') };
+    return { error_response: send_error(c, 503, EC.DB_NOT_CONFIGURED, 'Database binding (FILE_DB) is required for authentication.') };
 
   try {
     const user = await find_active_user_by_token(db, provided_token);
@@ -32,7 +32,7 @@ async function resolve_authenticated_user(c, provided_token) {
   } catch (error) {
     console.error('Authentication lookup failed', { error: error.message });
     return {
-      error_response: send_error(c, 503, 'AUTH_NOT_CONFIGURED', 'Users table is not configured. Run D1 migrations for authentication.')
+      error_response: send_error(c, 503, EC.AUTH_NOT_CONFIGURED, 'Users table is not configured. Run D1 migrations for authentication.')
     };
   }
 }
@@ -43,7 +43,7 @@ async function require_auth(c, next) {
 
   if (!provided_token) {
     log_debug(c, 'auth.missing_token', { header: c.req.header('authorization') ?? '(absent)' });
-    return send_error(c, 401, 'MISSING_TOKEN', 'Authorization header with Bearer token is required.');
+    return send_error(c, 401, EC.MISSING_TOKEN, 'Authorization header with Bearer token is required.');
   }
 
   const { user, error_response } = await resolve_authenticated_user(c, provided_token);
@@ -52,7 +52,7 @@ async function require_auth(c, next) {
 
   if (!user) {
     log_debug(c, 'auth.invalid_token', { provided_length: provided_token.length });
-    return send_error(c, 401, 'INVALID_TOKEN', 'Invalid or expired token.');
+    return send_error(c, 401, EC.INVALID_TOKEN, 'Invalid or expired token.');
   }
 
   log_debug(c, 'auth.ok', { owner_id: user.id });

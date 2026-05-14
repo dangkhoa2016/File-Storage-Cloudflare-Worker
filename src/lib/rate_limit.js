@@ -2,7 +2,7 @@
 // Pass the binding name as a string; the middleware reads it from c.env at runtime.
 // No-op when the binding is absent (local dev without CF proxy).
 
-import { send_error } from './errors.js';
+import { send_error, ERROR_CODES as EC } from './errors.js';
 
 // Creates a rate-limit middleware for a specific RateLimiter binding.
 // binding_name — key on c.env that holds the RateLimiter (e.g. 'UPLOAD_RATE_LIMITER').
@@ -24,7 +24,7 @@ function create_rate_limit_middleware(binding_name, injected_limiter = null) {
     const { success } = await limiter.limit({ key });
 
     if (!success)
-      return send_error(c, 429, 'RATE_LIMIT_EXCEEDED', 'Too many requests. Please try again later.');
+      return send_error(c, 429, EC.RATE_LIMIT_EXCEEDED, 'Too many requests. Please try again later.');
 
     await next();
   };
