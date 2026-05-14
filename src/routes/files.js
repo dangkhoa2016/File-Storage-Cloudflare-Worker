@@ -10,7 +10,7 @@
 
 import { z } from 'zod';
 import { send_error, ERROR_CODES as EC } from '../lib/errors.js';
-import { log_debug } from '../lib/logger.js';
+import { log_debug, log_warn, log_error } from '../lib/logger.js';
 import { require_auth, optional_auth } from '../lib/auth.js';
 import { create_rate_limit_middleware } from '../lib/rate_limit.js';
 import { get_adapter, get_storage_type, IMPLEMENTED, ADAPTERS } from '../services/storage/registry.js';
@@ -100,7 +100,7 @@ async function load_stored_provider_config(c, db, owner_id, storage_type) {
       runtime_config: c.get('config'),
     });
   } catch (error) {
-    console.warn('Failed to load stored provider config', { owner_id, storage_type, error: error.message });
+    log_warn(c, 'storage.config_load_failed', { owner_id, storage_type, error: error.message });
     return null;
   }
 }
@@ -156,7 +156,7 @@ async function persist_user_provider_config(c, db, adapter, storage_type, owner_
     });
     log_debug(c, 'storage.user_config_persisted', { owner_id, storage_type });
   } catch (error) {
-    console.warn('Failed to persist provider config', { owner_id, storage_type, error: error.message });
+    log_warn(c, 'storage.config_persist_failed', { owner_id, storage_type, error: error.message });
   }
 }
 
@@ -327,7 +327,7 @@ async function handle_upload(c) {
     });
   } catch (err) {
     await delete_file_record(c.env, db, file_id).catch(() => {});
-    console.error('Upload failed', { file_id, storage_type, error: err.message });
+    log_error(c, 'storage.upload_failed', { file_id, storage_type, owner_id, error: err.message });
     return send_error(c, 502, EC.UPLOAD_FAILED, 'Failed to upload file to storage provider.');
   }
   log_debug(c, 'upload.complete', { file_id, storage_type, external_id: upload_result.external_id });
@@ -527,8 +527,7 @@ async function handle_delete(c) {
         );
         if (config_ok.valid) {
           await adapter.delete_object(c.env, provider_config, file.external_id).catch((err) => {
-            console.warn('Physical delete failed (file soft-deleted anyway)',
-              { id, storage_type: file.storage_type, error: err.message });
+            log_warn(c, 'storage.physical_delete_failed', { id, storage_type: file.storage_type, owner_id: file.owner_id, error: err.message });
           });
         }
       }

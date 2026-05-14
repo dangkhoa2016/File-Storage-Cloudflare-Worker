@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import { get_runtime_config } from './config/env.js';
 import { security_headers_middleware } from './lib/security_headers.js';
-import { logger_middleware } from './lib/logger.js';
+import { logger_middleware, log_error } from './lib/logger.js';
 import { cors_middleware } from './lib/cors.js';
 import { send_error, ERROR_CODES as EC } from './lib/errors.js';
 import { register_health_routes } from './routes/health.js';
@@ -35,7 +35,7 @@ function build_app({ config: injected_config } = {}) {
   app.notFound((c) => send_error(c, 404, EC.ROUTE_NOT_FOUND, '404 Route not found.'));
 
   app.onError((error, c) => {
-    console.error('Unhandled error', { message: error.message, code: error.code });
+    log_error(c, 'app.unhandled_error', { message: error.message, code: error.code });
     const status_code = error.statusCode >= 400 ? error.statusCode : 500;
     const code = error.code || (status_code === 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR');
     const message = status_code === 500 ? '500 Internal Server Error.' : error.message;

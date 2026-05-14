@@ -50,6 +50,36 @@ function log_debug(c, event, fields = {}) {
   );
 }
 
+// Warning log helper. Always emits (not gated by LOG_LEVEL).
+// Usage: log_warn(c, 'storage.config_load_failed', { owner_id, error })
+function log_warn(c, event, fields = {}) {
+  const config = c.get?.('config');
+  emit_log(
+    {
+      requestId: c.get('requestId') ?? 'unknown',
+      level: 'warn',
+      event,
+      ...fields,
+    },
+    { log_level: 'warn', structured_logging_enabled: config?.structured_logging_enabled ?? true }
+  );
+}
+
+// Error log helper. Always emits (not gated by LOG_LEVEL).
+// Usage: log_error(c, 'storage.upload_failed', { file_id, error })
+function log_error(c, event, fields = {}) {
+  const config = c.get?.('config');
+  emit_log(
+    {
+      requestId: c.get('requestId') ?? 'unknown',
+      level: 'error',
+      event,
+      ...fields,
+    },
+    { log_level: 'error', structured_logging_enabled: config?.structured_logging_enabled ?? true }
+  );
+}
+
 async function logger_middleware(c, next) {
   const request_id = generate_request_id();
   const start_ms = Date.now();
@@ -88,4 +118,4 @@ async function logger_middleware(c, next) {
   emit_log({ requestId: request_id, method, url, statusCode: status_code, durationMs: duration_ms, event: 'request_completed' }, log_opts);
 }
 
-export { logger_middleware, emit_log, generate_request_id, log_debug };
+export { logger_middleware, emit_log, generate_request_id, log_debug, log_warn, log_error };

@@ -4,7 +4,7 @@
 // On failure: returns 401 Unauthorized.
 
 import { send_error, ERROR_CODES as EC } from './errors.js';
-import { log_debug } from './logger.js';
+import { log_debug, log_error } from './logger.js';
 import { find_active_user_by_token } from '../services/d1_users.js';
 
 // Extracts the Bearer token from the Authorization header.
@@ -30,7 +30,7 @@ async function resolve_authenticated_user(c, provided_token) {
     const user = await find_active_user_by_token(db, provided_token);
     return { user };
   } catch (error) {
-    console.error('Authentication lookup failed', { error: error.message });
+    log_error(c, 'auth.lookup_failed', { error: error.message });
     return {
       error_response: send_error(c, 503, EC.AUTH_NOT_CONFIGURED, 'Users table is not configured. Run D1 migrations for authentication.')
     };
