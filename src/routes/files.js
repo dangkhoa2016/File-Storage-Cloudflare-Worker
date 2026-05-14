@@ -40,6 +40,44 @@ const upload_query_schema = z.object({
   storage_type: z.string().optional(),
 });
 
+const multipart_form_schema = z.object({
+  checksum: z.string().max(128).optional().nullable(),
+  storage_type: z.string().max(64).optional().nullable(),
+});
+
+const octet_stream_headers_schema = z.object({
+  'x-filename': z.string().max(255).optional().nullable(),
+  'x-checksum': z.string().max(128).optional().nullable(),
+  'x-storage-type': z.string().max(64).optional().nullable(),
+});
+
+const list_query_schema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+function validation_error_response(parse_result, type = 'request') {
+  const messages = parse_result.error.issues.map(e => e.message);
+  return {
+    code: type === 'query' ? 'INVALID_QUERY' : 'INVALID_BODY',
+    message: type === 'query'
+      ? 'Invalid query parameters.'
+      : `Invalid ${type} data.`,
+    details: messages,
+  };
+}
+
+function validate_with_schema(schema, data, type = 'request') {
+  const result = schema.safeParse(data);
+  if (!result.success) {
+    return {
+      ok: false,
+      error: validation_error_response(result, type),
+    };
+  }
+  return { ok: true, data: result.data };
+}
+
 function adapter_supports_user_settings(adapter) {
   return typeof adapter?.extract_request_config === 'function';
 }
@@ -153,16 +191,16 @@ async function handle_upload(c) {
     return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
 
   // Validate query parameters
-  const query_parse = upload_query_schema.safeParse({
+  const query_validation = validate_with_schema(upload_query_schema, {
     access_level: c.req.query('access_level'),
     storage_type: c.req.query('storage_type'),
-  });
+  }, 'query');
 
-  if (!query_parse.success) {
-    return send_error(c, 400, 'INVALID_QUERY', 'Invalid query parameters.', query_parse.error.errors.map(e => e.message));
+  if (!query_validation.ok) {
+    return send_error(c, 400, query_validation.error.code, query_validation.error.message, query_validation.error.details);
   }
 
-  const { access_level } = query_parse.data;
+  const { access_level } = query_validation.data;
   const content_type_header = c.req.header('content-type') ?? '';
   const max_size = config?.max_upload_size_bytes ?? 10 * 1024 * 1024;
 
@@ -180,25 +218,49 @@ async function handle_upload(c) {
     if (!file_entry || typeof file_entry === 'string')
       return send_error(c, 400, 'MISSING_FILE', 'A "file" field is required in the form data.');
 
+    if (!(file_entry instanceof File))
+      return send_error(c, 400, 'INVALID_FILE', 'The "file" field must contain a valid file.');
+
+    // Validate non-file form fields with Zod
+    const form_validation = validate_with_schema(multipart_form_schema, {
+      checksum: form_data.get('checksum') ?? null,
+      storage_type: form_data.get('storage_type') ?? null,
+    }, 'form');
+
+    if (!form_validation.ok) {
+      return send_error(c, 400, form_validation.error.code, form_validation.error.message, form_validation.error.details);
+    }
+
     filename      = sanitize_filename(file_entry.name || 'upload');
     content_type  = file_entry.type || 'application/octet-stream';
     declared_size = file_entry.size;
     stream        = file_entry.stream();
-    checksum      = form_data.get('checksum') ?? null;
+    checksum      = form_validation.data.checksum;
 
     if (declared_size > max_size)
       return send_error(c, 413, 'FILE_TOO_LARGE', `File exceeds maximum allowed size of ${max_size} bytes.`);
   } else {
+    // Validate octet-stream headers with Zod
+    const headers_validation = validate_with_schema(octet_stream_headers_schema, {
+      'x-filename': c.req.header('x-filename') ?? null,
+      'x-checksum': c.req.header('x-checksum') ?? null,
+      'x-storage-type': c.req.header('x-storage-type') ?? null,
+    }, 'headers');
+
+    if (!headers_validation.ok) {
+      return send_error(c, 400, headers_validation.error.code, headers_validation.error.message, headers_validation.error.details);
+    }
+
     const content_length = Number.parseInt(c.req.header('content-length') ?? '0', 10);
 
     if (Number.isFinite(content_length) && content_length > max_size)
       return send_error(c, 413, 'FILE_TOO_LARGE', `File exceeds maximum allowed size of ${max_size} bytes.`);
 
-    filename      = sanitize_filename(c.req.header('x-filename') || 'upload');
+    filename      = sanitize_filename(headers_validation.data['x-filename'] || 'upload');
     content_type  = content_type_header || 'application/octet-stream';
     declared_size = Number.isFinite(content_length) && content_length > 0 ? content_length : null;
     stream        = c.req.raw.body;
-    checksum      = c.req.header('x-checksum') ?? null;
+    checksum      = headers_validation.data['x-checksum'];
 
     if (!stream)
       return send_error(c, 400, 'MISSING_BODY', 'Request body is required for octet-stream upload.');
@@ -287,8 +349,16 @@ async function handle_list(c) {
   if (!db)
     return send_error(c, 503, 'DB_NOT_CONFIGURED', 'Database binding (FILE_DB) is not configured.');
 
-  const limit = Math.min(Number.parseInt(c.req.query('limit') ?? '50', 10) || 50, 100);
-  const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0', 10) || 0, 0);
+  const list_validation = validate_with_schema(list_query_schema, {
+    limit: c.req.query('limit'),
+    offset: c.req.query('offset'),
+  }, 'query');
+
+  if (!list_validation.ok) {
+    return send_error(c, 400, list_validation.error.code, list_validation.error.message, list_validation.error.details);
+  }
+
+  const { limit, offset } = list_validation.data;
 
   const files = await list_files_for_owner(c.env, db, owner_id, { limit, offset });
   return c.json({ data: files, limit, offset });
