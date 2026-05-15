@@ -45,7 +45,7 @@ const ERROR_CODES = {
   ORIGIN_NOT_ALLOWED: 'ORIGIN_NOT_ALLOWED',
 };
 
-function send_error(c, status_code, code, message, details) {
+function send_error(c, status_code, code, message, details, headers = {}) {
   // 5xx errors are always logged — they indicate server-side config or infra problems.
   if (status_code >= 500) {
     const config = c.get?.('config');
@@ -73,7 +73,11 @@ function send_error(c, status_code, code, message, details) {
   if (details !== undefined)
     body.details = details;
 
-  return c.json(body, status_code);
+  const response = c.json(body, status_code);
+  for (const [key, value] of Object.entries(headers)) {
+    response.headers.set(key, value);
+  }
+  return response;
 }
 
 export { send_error, ERROR_CODES };

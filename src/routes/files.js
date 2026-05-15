@@ -28,6 +28,12 @@ import {
   list_files_for_owner,
   delete_file_record
 } from '../services/d1_metadata.js';
+import {
+  get_cached_public_file,
+  cache_public_file,
+  invalidate_cached_files_by_name,
+  DEFAULT_TTL_SECONDS
+} from '../lib/cache.js';
 
 const UUID_PARAM_PATTERN = '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}';
 const FILE_ID_ROUTE = `/files/:id{${UUID_PARAM_PATTERN}}`;
@@ -337,6 +343,14 @@ async function handle_upload(c) {
   // ── 6. Mark record ready ──────────────────────────────────────────────────
   await update_file_status(c.env, db, file_id, 'ready', upload_result.external_id);
 
+  // Invalidate any cached entry for this filename (new upload may shadow or create ambiguity).
+  if (access_level === 'public') {
+    const kv = c.env?.FILE_KV;
+    if (kv) {
+      await invalidate_cached_files_by_name(kv, filename);
+    }
+  }
+
   const file = await get_active_file(c.env, db, file_id);
   return c.json({ data: file }, 201);
 }
@@ -455,6 +469,7 @@ async function handle_file_content(c, disposition) {
 
 async function handle_public_file_by_name(c) {
   const db = c.env?.FILE_DB;
+  const kv = c.env?.FILE_KV;
   const requested_name = c.req.param('name');
   const file_name = sanitize_filename(requested_name);
 
@@ -464,21 +479,49 @@ async function handle_public_file_by_name(c) {
   if (!requested_name || file_name !== requested_name)
     return send_error(c, 400, EC.INVALID_FILE_NAME, 'Invalid file name.');
 
-  const matches = await list_active_public_files_by_name(c.env, db, file_name, { limit: 2 });
-  if (matches.length === 0)
-    return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.');
+  let cache_status = 'BYPASS';
+  let file = null;
 
-  if (matches.length > 1)
-    return send_error(c, 409, EC.PUBLIC_FILE_NAME_AMBIGUOUS, 'More than one public file uses this name. Use the file id route instead.');
+  // ── 1. Check KV cache ────────────────────────────────────────────────────
+  if (kv) {
+    cache_status = 'MISS';
+    const cached = await get_cached_public_file(kv, file_name);
+    if (cached) {
+      cache_status = 'HIT';
+      file = cached;
+      log_debug(c, 'public_file.cache_hit', { file_name });
+    }
+  }
 
-  const [file] = matches;
+  // ── 2. Cache miss — query D1 ─────────────────────────────────────────────
+  if (!file) {
+    const matches = await list_active_public_files_by_name(c.env, db, file_name, { limit: 2 });
+    if (matches.length === 0)
+      return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.', undefined, { 'CF-Cache-Status': cache_status });
+
+    if (matches.length > 1)
+      return send_error(c, 409, EC.PUBLIC_FILE_NAME_AMBIGUOUS, 'More than one public file uses this name. Use the file id route instead.', undefined, { 'CF-Cache-Status': cache_status });
+
+    [file] = matches;
+
+    // Warm the cache for next request.
+    if (kv) {
+      await cache_public_file(kv, file_name, file, DEFAULT_TTL_SECONDS);
+    }
+  }
+
   log_debug(c, 'download.file_found_by_name', {
     file_name,
     file_id: file.id,
     storage_type: file.storage_type,
+    cache_status,
   });
 
-  return build_file_content_response(c, db, file, 'inline');
+  const response = await build_file_content_response(c, db, file, 'inline');
+  if (response instanceof Response) {
+    response.headers.set('CF-Cache-Status', cache_status);
+  }
+  return response;
 }
 
 async function handle_inline_content(c) {
@@ -510,6 +553,14 @@ async function handle_delete(c) {
   // Soft-delete metadata first so the file is inaccessible even if physical delete fails.
   await soft_delete_file(c.env, db, id);
   log_debug(c, 'delete.soft_deleted', { file_id: id });
+
+  // Invalidate cache if the deleted file was public (could have been cached by name).
+  if (file.access_level === 'public') {
+    const kv = c.env?.FILE_KV;
+    if (kv) {
+      await invalidate_cached_files_by_name(kv, file.name);
+    }
+  }
 
   // Best-effort physical delete via the correct adapter.
   if (file.external_id) {
