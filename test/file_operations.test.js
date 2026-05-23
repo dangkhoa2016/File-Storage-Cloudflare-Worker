@@ -55,11 +55,17 @@ class FakeD1Database {
 
   async run(sql, params) {
     if (sql.startsWith('INSERT INTO files')) {
-      const [id, name, size, mime_type, extension, storage_type, access_level, owner_id, checksum] = params;
+      const [
+        id, name, size, mime_type, extension,
+        storage_type, access_level, owner_id, checksum,
+        origin_file_id = null, replica_group_id = null, is_replica = 0,
+      ] = params;
       const created = this.next_timestamp();
       this.files.set(id, {
         id, name, size, mime_type, extension, status: 'pending', storage_type, access_level, owner_id, checksum,
-        external_id: null, created_at: created.stamp, updated_at: created.stamp, deleted_at: null, _created_index: created.index,
+        external_id: null, created_at: created.stamp, updated_at: created.stamp, deleted_at: null,
+        origin_file_id, replica_group_id: replica_group_id ?? id, is_replica,
+        _created_index: created.index,
       });
       return { success: true };
     }
@@ -139,6 +145,43 @@ class FakeD1Database {
         .map((file) => ({ ...file }));
       return { results };
     }
+    if (sql.startsWith('SELECT * FROM files WHERE replica_group_id = ?')) {
+      const [group_id] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.replica_group_id === group_id && file.status === 'ready' && file.deleted_at === null)
+        .sort((left, right) => left._created_index - right._created_index)
+        .map((file) => ({ ...file }));
+      return { results };
+    }
+    if (sql.startsWith('SELECT * FROM files WHERE owner_id = ? AND name = ?')) {
+      const [owner_id, name, limit] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.owner_id === owner_id && file.name === name && file.deleted_at === null)
+        .sort((left, right) => right._created_index - left._created_index)
+        .slice(0, limit)
+        .map((file) => ({ ...file }));
+      return { results };
+    }
+    if (sql.startsWith('SELECT name FROM files WHERE owner_id = ? AND name LIKE ?')) {
+      const [owner_id, pattern, limit] = params;
+      const prefix = pattern.endsWith('%') ? pattern.slice(0, -1) : pattern;
+      const results = [...this.files.values()]
+        .filter((file) => file.owner_id === owner_id && file.name.startsWith(prefix) && file.deleted_at === null)
+        .sort((left, right) => left.name.localeCompare(right.name))
+        .slice(0, limit)
+        .map((file) => ({ name: file.name }));
+      return { results };
+    }
+    if (sql.startsWith('SELECT * FROM files') && sql.includes("access_level = 'public'")) {
+      const [name, limit] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.name === name && file.access_level === 'public' && file.status === 'ready' && file.deleted_at === null)
+        .sort((left, right) => right._created_index - left._created_index)
+        .slice(0, limit)
+        .map((file) => ({ ...file }));
+      return { results };
+    }
+
     throw new Error(`Unsupported all SQL in test fake: ${sql}`);
   }
 }

@@ -1,12 +1,14 @@
 // File routes — Phase 1 MVP (R2 + D1).
 //
-// POST   /files               — Upload a file (multipart/form-data or octet-stream).
-// GET    /files               — List files owned by the authenticated user.
-// GET    /files/:id           — Get file metadata by UUID.
-// GET    /files/:name         — Stream a uniquely named public file inline.
-// GET    /files/:id/content   — Stream file content inline. Range header supported.
-// GET    /files/:id/download  — Download file as attachment. Range header supported.
-// DELETE /files/:id           — Soft-delete a file.
+// POST   /files                  — Upload a file (multipart/form-data or octet-stream).
+// POST   /files/duplicate        — Duplicate a file the caller owns. Accepts file_id or file_name.
+// POST   /files/:id/duplicate    — Duplicate by UUID (sugar for POST /files/duplicate).
+// GET    /files                  — List files owned by the authenticated user.
+// GET    /files/:id              — Get file metadata by UUID.
+// GET    /files/:name            — Stream a uniquely named public file inline.
+// GET    /files/:id/content      — Stream file content inline. Range header supported.
+// GET    /files/:id/download     — Download file as attachment. Range header supported.
+// DELETE /files/:id              — Soft-delete a file.
 
 import { z } from 'zod';
 import { send_error, ERROR_CODES as EC } from '../lib/errors.js';
@@ -15,10 +17,11 @@ import { require_auth, optional_auth } from '../lib/auth.js';
 import { create_rate_limit_middleware } from '../lib/rate_limit.js';
 import { get_adapter, get_storage_type, IMPLEMENTED, ADAPTERS } from '../services/storage/registry.js';
 import {
-  get_user_storage_settings,
-  merge_storage_config,
-  upsert_user_storage_settings,
-} from '../services/d1_user_storage_settings.js';
+  resolve_provider_config,
+  persist_user_provider_config,
+} from '../services/provider_config.js';
+import { fetch_with_failover } from '../services/replica_failover.js';
+import { duplicate_file } from '../services/file_duplicate.js';
 import {
   create_file_record,
   get_active_file,
@@ -62,6 +65,14 @@ const list_query_schema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
+const duplicate_body_schema = z.object({
+  file_id: z.string().uuid().optional(),
+  file_name: z.string().min(1).max(255).optional(),
+  target_storage_type: z.string().min(1).max(64).optional(),
+}).refine((value) => value.file_id || value.file_name, {
+  message: 'Either file_id or file_name is required.',
+});
+
 function validation_error_response(parse_result, type = 'request') {
   const messages = parse_result.error.issues.map(e => e.message);
   return {
@@ -82,88 +93,6 @@ function validate_with_schema(schema, data, type = 'request') {
     };
   }
   return { ok: true, data: result.data };
-}
-
-function adapter_supports_user_settings(adapter) {
-  return typeof adapter?.extract_request_config === 'function';
-}
-
-function has_config_values(config = {}) {
-  return Object.values(config).some((value) => {
-    if (typeof value === 'string')
-      return value.trim().length > 0;
-
-    return value !== null && value !== undefined;
-  });
-}
-
-async function load_stored_provider_config(c, db, owner_id, storage_type) {
-  if (!db || owner_id == null)
-    return null;
-
-  try {
-    return await get_user_storage_settings(c.env, db, owner_id, storage_type, {
-      runtime_config: c.get('config'),
-    });
-  } catch (error) {
-    log_warn(c, 'storage.config_load_failed', { owner_id, storage_type, error: error.message });
-    return null;
-  }
-}
-
-async function resolve_provider_config(c, db, adapter, storage_type, owner_id, form_data = null) {
-  const live_config = adapter.extract_config(c, form_data);
-  const live_config_check = adapter.validate_config(live_config);
-
-  if (live_config_check.valid || !adapter_supports_user_settings(adapter)) {
-    return {
-      provider_config: live_config,
-      config_check: live_config_check,
-      config_source: 'request_or_env',
-    };
-  }
-
-  const stored_config = await load_stored_provider_config(c, db, owner_id, storage_type);
-  if (!stored_config) {
-    return {
-      provider_config: live_config,
-      config_check: live_config_check,
-      config_source: 'request_or_env',
-    };
-  }
-
-  const merged_config = merge_storage_config(live_config, stored_config);
-  return {
-    provider_config: merged_config,
-    config_check: adapter.validate_config(merged_config),
-    config_source: 'stored_fallback',
-  };
-}
-
-async function persist_user_provider_config(c, db, adapter, storage_type, owner_id, form_data = null) {
-  if (!db || owner_id == null || !adapter_supports_user_settings(adapter))
-    return;
-
-  const request_config = adapter.extract_request_config(c, form_data);
-  if (!has_config_values(request_config))
-    return;
-
-  const request_config_check = adapter.validate_config(request_config);
-  if (!request_config_check.valid)
-    return;
-
-  try {
-    await upsert_user_storage_settings(c.env, db, {
-      user_id: owner_id,
-      storage_type,
-      config: request_config,
-    }, {
-      runtime_config: c.get('config'),
-    });
-    log_debug(c, 'storage.user_config_persisted', { owner_id, storage_type });
-  } catch (error) {
-    log_warn(c, 'storage.config_persist_failed', { owner_id, storage_type, error: error.message });
-  }
 }
 
 // Derives the file extension from a filename string.
@@ -399,39 +328,30 @@ async function handle_get_metadata(c) {
 }
 
 async function build_file_content_response(c, db, file, disposition) {
-  // Resolve the adapter that was used when the file was uploaded.
-  const adapter = get_adapter(file.storage_type);
-  if (!adapter)
-    return send_error(c, 500, EC.ADAPTER_NOT_FOUND, `No adapter found for storage type "${file.storage_type}".`);
-
-  const binding_check = adapter.validate_binding(c.env);
-  if (!binding_check.valid)
-    return send_error(c, 503, EC.STORAGE_NOT_CONFIGURED, binding_check.error);
-
-  // Extract credentials from env/request first, then fall back to the uploader's stored provider config.
-  const { provider_config, config_check, config_source } = await resolve_provider_config(
-    c,
-    db,
-    adapter,
-    file.storage_type,
-    file.owner_id,
-    null
-  );
-  log_debug(c, 'download.config_check', { valid: config_check.valid, missing: config_check.missing ?? null, source: config_source });
-  if (!config_check.valid)
-    return send_error(c, 503, EC.MISSING_PROVIDER_CONFIG,
-      'Storage provider credentials are not configured for download.', config_check.missing);
-
   const range_header = c.req.header('range') ?? null;
   log_debug(c, 'download.fetching_object', { file_id: file.id, range: range_header ?? 'none' });
-  const storage_object = await adapter.get_object(c.env, provider_config, file.external_id, range_header);
 
-  if (!storage_object)
-    return send_error(c, 404, EC.OBJECT_NOT_FOUND, 'File data not found in storage.');
+  // Failover picks a healthy replica from the group; if none exist it falls
+  // back to the original file row. On total failure the helper returns null.
+  const fetched = await fetch_with_failover(c, db, file, range_header, { preferred: file });
+
+  if (!fetched) {
+    return send_error(c, 502, EC.ALL_REPLICAS_FAILED,
+      'All replicas of this file are currently unreachable.');
+  }
+
+  const { storage_object, replica } = fetched;
+  log_debug(c, 'download.served_via_replica', {
+    file_id: file.id,
+    replica_id: replica.id,
+    storage_type: replica.storage_type,
+  });
 
   // Build clean response headers — never forward provider-internal headers.
+  // Use the requested file's metadata for the visible name; replicas share
+  // mime_type/size by construction so falling back to `file` is safe.
   const headers = new Headers();
-  headers.set('Content-Type', file.mime_type || 'application/octet-stream');
+  headers.set('Content-Type', file.mime_type || replica.mime_type || 'application/octet-stream');
   headers.set('X-Content-Type-Options', 'nosniff');
 
   if (storage_object.size)
@@ -499,8 +419,13 @@ async function handle_public_file_by_name(c) {
     if (matches.length === 0)
       return send_error(c, 404, EC.FILE_NOT_FOUND, 'File not found.', undefined, { 'CF-Cache-Status': cache_status });
 
-    if (matches.length > 1)
-      return send_error(c, 409, EC.PUBLIC_FILE_NAME_AMBIGUOUS, 'More than one public file uses this name. Use the file id route instead.', undefined, { 'CF-Cache-Status': cache_status });
+    if (matches.length > 1) {
+      // Replicas in the same group share the filename; treat them as one logical file.
+      const first_group = matches[0].replica_group_id ?? matches[0].id;
+      const all_same_group = matches.every((row) => (row.replica_group_id ?? row.id) === first_group);
+      if (!all_same_group)
+        return send_error(c, 409, EC.PUBLIC_FILE_NAME_AMBIGUOUS, 'More than one public file uses this name. Use the file id route instead.', undefined, { 'CF-Cache-Status': cache_status });
+    }
 
     [file] = matches;
 
@@ -588,12 +513,74 @@ async function handle_delete(c) {
   return c.json({ data: { id, deleted: true } });
 }
 
+// POST /files/duplicate (body-based) and POST /files/:id/duplicate (path-based).
+async function handle_duplicate(c) {
+  const owner_id = c.get('owner_id');
+  const path_id = c.req.param('id') ?? null;
+
+  // Both multipart (when target needs new credentials) and JSON are supported.
+  let body = {};
+  let form_data = null;
+  const content_type = c.req.header('content-type') ?? '';
+
+  if (content_type.includes('multipart/form-data')) {
+    try {
+      form_data = await c.req.formData();
+    } catch {
+      return send_error(c, 400, EC.INVALID_BODY, 'Failed to parse multipart/form-data body.');
+    }
+    body = {
+      file_id: form_data.get('file_id') ?? undefined,
+      file_name: form_data.get('file_name') ?? undefined,
+      target_storage_type: form_data.get('target_storage_type') ?? undefined,
+    };
+  } else if (content_type.includes('application/json')) {
+    try {
+      body = await c.req.json();
+    } catch {
+      return send_error(c, 400, EC.INVALID_BODY, 'Invalid JSON body.');
+    }
+  }
+
+  // Path id wins over body id (it's the more specific reference).
+  if (path_id) body.file_id = path_id;
+
+  const validation = validate_with_schema(duplicate_body_schema, body, 'body');
+  if (!validation.ok)
+    return send_error(c, 400, validation.error.code, validation.error.message, validation.error.details);
+
+  const { file_id, file_name, target_storage_type } = validation.data;
+
+  const result = await duplicate_file(c, {
+    owner_id,
+    file_id: file_id ?? null,
+    file_name: file_name ? sanitize_filename(file_name) : null,
+    target_storage_type: target_storage_type ?? null,
+    form_data,
+  });
+
+  if (!result.ok)
+    return send_error(c, result.status, result.code, result.message, result.details);
+
+  // A new public replica shares the original filename → invalidate KV cache so
+  // future GET /files/:name lookups see the larger candidate set.
+  if (result.file?.access_level === 'public') {
+    const kv = c.env?.FILE_KV;
+    if (kv)
+      await invalidate_cached_files_by_name(kv, result.file.name);
+  }
+
+  return c.json({ data: result.file }, 201);
+}
+
 function register_file_routes(app) {
   const upload_limiter = create_rate_limit_middleware('UPLOAD_RATE_LIMITER');
   const download_limiter = create_rate_limit_middleware('DOWNLOAD_RATE_LIMITER');
 
   // Authenticated write routes.
   app.post('/files', require_auth, upload_limiter, handle_upload);
+  app.post('/files/duplicate', require_auth, upload_limiter, handle_duplicate);
+  app.post(`${FILE_ID_ROUTE}/duplicate`, require_auth, upload_limiter, handle_duplicate);
   app.get('/files', require_auth, handle_list);
   app.delete(FILE_ID_ROUTE, require_auth, handle_delete);
 

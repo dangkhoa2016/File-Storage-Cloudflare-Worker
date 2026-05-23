@@ -426,6 +426,116 @@ Giống `/files/:id/content` với `Content-Disposition: inline` và header `CF-
 
 ---
 
+### Duplicate File (Tạo bản sao)
+
+```
+POST /files/:id/duplicate
+POST /files/duplicate
+```
+
+**Auth:** Bắt buộc
+
+Tạo một bản sao của file mà người gọi đã sở hữu. Bản sao tham chiếu về file gốc
+qua `origin_file_id` và `replica_group_id`; nhờ đó các endpoint phục vụ file có
+thể failover giữa các bản sao khi provider chính bị lỗi hoặc bị rate-limit.
+
+Dữ liệu nguồn được stream từ provider gốc dùng credential đã lưu trong
+`user_storage_settings` (lưu lần đầu khi upload file gốc). Provider đích nhận
+bytes qua adapter tương ứng:
+
+- **Cùng provider với file gốc** → dùng lại credential gốc và gắn hậu tố
+  ` - copy` (kèm số đếm tăng dần nếu cần) vào tên file để danh sách dễ đọc.
+- **Provider khác, credential đã được lưu** → dùng lại credential đã lưu, không
+  cần gửi gì thêm.
+- **Provider khác, chưa có credential nào được lưu** → đọc credential từ
+  request body (multipart fields hoặc các header tương ứng), validate, upload,
+  rồi lưu vào `user_storage_settings` khi thành công.
+
+File mới kế thừa `access_level`, `mime_type`, `size`, `extension`, `checksum`
+từ file gốc. Cờ `is_replica` được đặt thành `1`.
+
+#### Path Parameters
+
+| Tham số | Kiểu | Bắt buộc | Mô tả |
+|-----------|------|----------|-------------|
+| `id` | UUID | Khi dùng `POST /files/:id/duplicate` | UUID file gốc |
+
+#### Request Body (JSON hoặc multipart/form-data)
+
+| Trường | Kiểu | Bắt buộc | Mô tả |
+|-------|------|----------|-------------|
+| `file_id` | UUID | Cái này hoặc `file_name` | ID file nguồn |
+| `file_name` | string | Cái này hoặc `file_id` | Tên file nguồn mà người gọi sở hữu |
+| `target_storage_type` | string | Không | Mặc định = `storage_type` của file gốc |
+
+Có thể truyền thêm các trường credential của adapter (vd: `s3_access_key_id`,
+`s3_secret_access_key`, `s3_region`, `s3_bucket_name`, `s3_endpoint_url`) khi
+đổi provider và chưa có credential nào được lưu.
+
+**Ví dụ — duplicate sang cùng provider:**
+
+```bash
+curl -X POST -H "Authorization: Bearer <token>" \
+  "https://<worker>/files/550e8400-e29b-41d4-a716-446655440000/duplicate"
+```
+
+**Ví dụ — duplicate sang provider khác:**
+
+```bash
+curl -X POST -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{ "file_id": "550e8400-...", "target_storage_type": "wasabi" }' \
+  "https://<worker>/files/duplicate"
+```
+
+#### Phản hồi thành công: `201 Created`
+
+```json
+{
+  "data": {
+    "id": "<new-uuid>",
+    "name": "report - copy.pdf",
+    "size": 12345,
+    "mime_type": "application/pdf",
+    "extension": "pdf",
+    "status": "ready",
+    "storage_type": "wasabi",
+    "access_level": "private",
+    "owner_id": 1,
+    "checksum": "...",
+    "external_id": "...",
+    "origin_file_id": "<source-uuid>",
+    "replica_group_id": "<group-root-uuid>",
+    "is_replica": 1,
+    "created_at": "2026-05-17 09:00:00",
+    "updated_at": "2026-05-17 09:00:00",
+    "deleted_at": null
+  }
+}
+```
+
+#### Phản hồi lỗi
+
+| Status | Code | Mô tả |
+|--------|------|-------------|
+| 400 | `INVALID_BODY` | Thiếu cả `file_id` lẫn `file_name` |
+| 400 | `MISSING_PROVIDER_CONFIG` | Credential provider đích chưa đủ |
+| 400 | `UNSUPPORTED_STORAGE_TYPE` | `target_storage_type` không nhận diện được |
+| 401 | `MISSING_TOKEN` / `INVALID_TOKEN` | Xác thực thất bại |
+| 403 | `ACCESS_DENIED` | Người gọi không sở hữu file gốc |
+| 404 | `FILE_NOT_FOUND` | Không tìm thấy file nguồn (theo id hoặc name) |
+| 409 | `FILE_NAME_AMBIGUOUS_OWNER` | `file_name` trùng với nhiều file; nên dùng `file_id` |
+| 409 | `ORIGIN_NOT_READY` | File nguồn chưa ở trạng thái `ready` |
+| 413 | `FILE_TOO_LARGE` | File nguồn vượt `MAX_DUPLICATE_SIZE_BYTES` |
+| 501 | `NOT_IMPLEMENTED` | Adapter đích chưa được implement |
+| 502 | `ORIGIN_OBJECT_MISSING` | Không đọc được bytes từ provider gốc |
+| 502 | `DUPLICATE_FAILED` | Provider đích từ chối upload |
+| 503 | `DB_NOT_CONFIGURED` | Thiếu binding D1 |
+| 503 | `STORAGE_NOT_CONFIGURED` | Thiếu binding ở provider gốc hoặc đích |
+| 503 | `MISSING_PROVIDER_CONFIG` | Không load được credential của provider gốc |
+
+---
+
 ### Xóa File
 
 ```
@@ -515,6 +625,16 @@ curl -X DELETE -H "Authorization: Bearer <token>" \
 | `OBJECT_NOT_FOUND` | 404 | Không tìm thấy dữ liệu file trong storage backend |
 | `PUBLIC_FILE_NAME_AMBIGUOUS` | 409 | Nhiều file public trùng tên |
 
+### Lỗi Duplicate / Replica
+
+| Code | HTTP Status | Mô tả |
+|------|-------------|-------------|
+| `FILE_NAME_AMBIGUOUS_OWNER` | 409 | `file_name` trùng với nhiều file của người gọi |
+| `ORIGIN_NOT_READY` | 409 | File nguồn chưa ở trạng thái `ready` |
+| `ORIGIN_OBJECT_MISSING` | 502 | Không đọc được bytes từ provider gốc |
+| `DUPLICATE_FAILED` | 502 | Provider đích từ chối upload trong lúc duplicate |
+| `ALL_REPLICAS_FAILED` | 502 | Mọi replica trong nhóm đều fail khi phục vụ file |
+
 ### Lỗi Hệ thống
 
 | Code | HTTP Status | Mô tả |
@@ -584,11 +704,41 @@ Rate limits được enforced thông qua Cloudflare native `RateLimiter` binding
 | Endpoint | Binding | Key |
 |----------|---------|-----|
 | `POST /files` | `UPLOAD_RATE_LIMITER` | Địa chỉ IP |
+| `POST /files/duplicate` | `UPLOAD_RATE_LIMITER` | Địa chỉ IP |
+| `POST /files/:id/duplicate` | `UPLOAD_RATE_LIMITER` | Địa chỉ IP |
 | `GET /files/:name` | `DOWNLOAD_RATE_LIMITER` | Địa chỉ IP |
 | `GET /files/:id/content` | `DOWNLOAD_RATE_LIMITER` | Địa chỉ IP |
 | `GET /files/:id/download` | `DOWNLOAD_RATE_LIMITER` | Địa chỉ IP |
 
 Khi binding vắng mặt (vd: phát triển local), rate limiting bị vô hiệu hóa.
+
+## Replica & Failover
+
+Mỗi row trong bảng `files` thuộc về một *replica group*. File mới upload là
+thành viên duy nhất của nhóm chính nó (`replica_group_id` bằng `id`); các bản
+sao tạo qua endpoint duplicate sẽ dùng chung `replica_group_id` với file nguồn.
+Khi một request tải file resolve được row metadata, worker random một replica
+khỏe mạnh trong nhóm để stream bytes về. Nếu replica đó lỗi, worker thử tiếp
+replica kế bên; chỉ khi *tất cả* replica đều fail thì request mới trả
+`502 ALL_REPLICAS_FAILED`.
+
+Lợi ích:
+
+- Phân tán traffic đọc giữa nhiều provider, giảm nguy cơ chạm rate limit của
+  từng provider.
+- Vượt qua sự cố của một provider khi vẫn còn ít nhất một replica truy cập
+  được.
+
+`GET /files/:name` cũng theo logic này: nhiều row public trùng tên sẽ được gộp
+thành một file logic nếu chúng thuộc cùng một replica group. Trùng tên giữa các
+group khác nhau vẫn trả `409 PUBLIC_FILE_NAME_AMBIGUOUS`.
+
+Cấu hình:
+
+| Biến | Mặc định | Mô tả |
+|----------|---------|-------------|
+| `REPLICA_FAILOVER_ENABLED` | `true` | Đặt `false` để tắt failover, luôn phục vụ từ row gốc |
+| `MAX_DUPLICATE_SIZE_BYTES` | `MAX_UPLOAD_SIZE_BYTES` | Giới hạn kích thước cho mỗi request duplicate |
 
 ## Schema Metadata File
 
@@ -607,6 +757,9 @@ Tất cả phản hồi metadata file đều gồm các trường sau:
 | `owner_id` | integer | ID của user đã upload file |
 | `checksum` | string \| null | Checksum tùy chọn cung cấp lúc upload |
 | `external_id` | string \| null | Định danh object phía provider |
+| `origin_file_id` | UUID \| null | Parent trực tiếp khi row này là bản sao |
+| `replica_group_id` | UUID | ID nhóm replica; bằng `id` khi không phải bản sao |
+| `is_replica` | integer | `1` khi row là bản sao, `0` nếu là bản gốc |
 | `created_at` | string (datetime) | Thời điểm tạo |
 | `updated_at` | string (datetime) | Thời điểm cập nhật lần cuối |
 | `deleted_at` | string \| null | Thời điểm soft-delete (null nếu đang hoạt động) |

@@ -48,12 +48,17 @@ function get_runtime_config(env = {}) {
   const storage_settings_master_key = typeof env.STORAGE_SETTINGS_MASTER_KEY === 'string' && env.STORAGE_SETTINGS_MASTER_KEY.trim()
     ? env.STORAGE_SETTINGS_MASTER_KEY.trim()
     : null;
+  const max_upload_size_bytes = parse_integer(env.MAX_UPLOAD_SIZE_BYTES, 10 * 1024 * 1024);
 
   return {
     allowed_origins,
     log_level: env.LOG_LEVEL ?? 'info',
     structured_logging_enabled: parse_boolean(env.ENABLE_STRUCTURED_LOGGING, true),
-    max_upload_size_bytes: parse_integer(env.MAX_UPLOAD_SIZE_BYTES, 10 * 1024 * 1024),
+    max_upload_size_bytes,
+    // Cap for the POST /files/:id/duplicate endpoint. Defaults to the upload cap.
+    max_duplicate_size_bytes: parse_integer(env.MAX_DUPLICATE_SIZE_BYTES, max_upload_size_bytes),
+    // When enabled, downloads probe sibling replicas if the primary provider fails.
+    replica_failover_enabled: parse_boolean(env.REPLICA_FAILOVER_ENABLED, true),
     storage_settings_master_key,
 
     is_origin_allowed(origin) {

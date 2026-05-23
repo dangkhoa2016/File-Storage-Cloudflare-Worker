@@ -74,7 +74,11 @@ class FakeD1Database {
 
   async run(sql, params) {
     if (sql.startsWith('INSERT INTO files')) {
-      const [id, name, size, mime_type, extension, storage_type, access_level, owner_id, checksum] = params;
+      const [
+        id, name, size, mime_type, extension,
+        storage_type, access_level, owner_id, checksum,
+        origin_file_id = null, replica_group_id = null, is_replica = 0,
+      ] = params;
       const created = this.next_timestamp();
       this.files.set(id, {
         id,
@@ -91,6 +95,9 @@ class FakeD1Database {
         created_at: created.stamp,
         updated_at: created.stamp,
         deleted_at: null,
+        origin_file_id,
+        replica_group_id: replica_group_id ?? id,
+        is_replica,
         _created_index: created.index,
       });
       return { success: true };
@@ -146,6 +153,36 @@ class FakeD1Database {
       return { success: true };
     }
 
+    if (sql.startsWith('SELECT * FROM files WHERE replica_group_id = ?')) {
+      const [group_id] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.replica_group_id === group_id && file.status === 'ready' && file.deleted_at === null)
+        .sort((left, right) => left._created_index - right._created_index)
+        .map((file) => clone_file(file));
+      return { results };
+    }
+
+    if (sql.startsWith('SELECT * FROM files WHERE owner_id = ? AND name = ?')) {
+      const [owner_id, name, limit] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.owner_id === owner_id && file.name === name && file.deleted_at === null)
+        .sort((left, right) => right._created_index - left._created_index)
+        .slice(0, limit)
+        .map((file) => clone_file(file));
+      return { results };
+    }
+
+    if (sql.startsWith('SELECT name FROM files WHERE owner_id = ? AND name LIKE ?')) {
+      const [owner_id, pattern, limit] = params;
+      const prefix = pattern.endsWith('%') ? pattern.slice(0, -1) : pattern;
+      const results = [...this.files.values()]
+        .filter((file) => file.owner_id === owner_id && file.name.startsWith(prefix) && file.deleted_at === null)
+        .sort((left, right) => left.name.localeCompare(right.name))
+        .slice(0, limit)
+        .map((file) => ({ name: file.name }));
+      return { results };
+    }
+
     throw new Error(`Unsupported run SQL in test fake: ${sql}`);
   }
 
@@ -185,6 +222,15 @@ class FakeD1Database {
   }
 
   async all(sql, params) {
+    if (sql.startsWith('SELECT * FROM files WHERE replica_group_id = ?')) {
+      const [group_id] = params;
+      const results = [...this.files.values()]
+        .filter((file) => file.replica_group_id === group_id && file.status === 'ready' && file.deleted_at === null)
+        .sort((left, right) => left._created_index - right._created_index)
+        .map((file) => clone_file(file));
+      return { results };
+    }
+
     if (sql === 'SELECT * FROM files WHERE owner_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ? OFFSET ?') {
       const [owner_id, limit, offset] = params;
       const results = [...this.files.values()]

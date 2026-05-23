@@ -426,6 +426,119 @@ Same as `/files/:id/content` with `Content-Disposition: inline` and `CF-Cache-St
 
 ---
 
+### Duplicate File
+
+```
+POST /files/:id/duplicate
+POST /files/duplicate
+```
+
+**Auth:** Required
+
+Creates a duplicate of a file the caller already owns. The new row points back
+to the source via `origin_file_id` and `replica_group_id` so the file
+serving endpoints can fail over between copies when one provider is unavailable
+or rate-limited.
+
+The source bytes are streamed from the original provider using the credentials
+saved in `user_storage_settings` (the row written when the source file was
+uploaded). The target provider receives the bytes through its own adapter:
+
+- **Same provider as origin** → reuses the origin credentials and appends
+  ` - copy` (and an incrementing counter, when needed) to the visible filename
+  so listings stay readable.
+- **Different provider, credentials already stored** → reuses the stored
+  credentials silently.
+- **Different provider, no stored credentials** → reads credentials from the
+  request body (multipart fields or matching headers), validates them, performs
+  the upload, then persists them on success so subsequent operations skip the
+  request-level credentials.
+
+The new file inherits `access_level`, `mime_type`, `size`, `extension` and
+`checksum` from the source. `is_replica` is set to `1`.
+
+#### Path Parameters
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | UUID | When using `POST /files/:id/duplicate` | Source file UUID |
+
+#### Request Body (JSON or multipart/form-data)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `file_id` | UUID | Either this or `file_name` | Source file id |
+| `file_name` | string | Either this or `file_id` | Source filename owned by the caller |
+| `target_storage_type` | string | No | Defaults to the source's storage type |
+
+Adapter credential fields (e.g. `s3_access_key_id`, `s3_secret_access_key`,
+`s3_region`, `s3_bucket_name`, `s3_endpoint_url`) may be included when changing
+provider and no stored credentials exist yet.
+
+**Example — duplicate to the same provider:**
+
+```bash
+curl -X POST -H "Authorization: Bearer <token>" \
+  "https://<worker>/files/550e8400-e29b-41d4-a716-446655440000/duplicate"
+```
+
+**Example — duplicate to a different provider:**
+
+```bash
+curl -X POST -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{ "file_id": "550e8400-...", "target_storage_type": "wasabi" }' \
+  "https://<worker>/files/duplicate"
+```
+
+#### Success Response: `201 Created`
+
+```json
+{
+  "data": {
+    "id": "<new-uuid>",
+    "name": "report - copy.pdf",
+    "size": 12345,
+    "mime_type": "application/pdf",
+    "extension": "pdf",
+    "status": "ready",
+    "storage_type": "wasabi",
+    "access_level": "private",
+    "owner_id": 1,
+    "checksum": "...",
+    "external_id": "...",
+    "origin_file_id": "<source-uuid>",
+    "replica_group_id": "<group-root-uuid>",
+    "is_replica": 1,
+    "created_at": "2026-05-17 09:00:00",
+    "updated_at": "2026-05-17 09:00:00",
+    "deleted_at": null
+  }
+}
+```
+
+#### Error Responses
+
+| Status | Code | Description |
+|--------|------|-------------|
+| 400 | `INVALID_BODY` | Missing `file_id` and `file_name` |
+| 400 | `MISSING_PROVIDER_CONFIG` | Target credentials are incomplete |
+| 400 | `UNSUPPORTED_STORAGE_TYPE` | `target_storage_type` is unknown |
+| 401 | `MISSING_TOKEN` / `INVALID_TOKEN` | Authentication failed |
+| 403 | `ACCESS_DENIED` | The caller does not own the source file |
+| 404 | `FILE_NOT_FOUND` | Source file does not exist (by id or name) |
+| 409 | `FILE_NAME_AMBIGUOUS_OWNER` | `file_name` matches multiple files; use `file_id` |
+| 409 | `ORIGIN_NOT_READY` | Source file is not in the `ready` state |
+| 413 | `FILE_TOO_LARGE` | Source exceeds `MAX_DUPLICATE_SIZE_BYTES` |
+| 501 | `NOT_IMPLEMENTED` | Target adapter is registered but not implemented |
+| 502 | `ORIGIN_OBJECT_MISSING` | Source bytes could not be read from the origin provider |
+| 502 | `DUPLICATE_FAILED` | Target provider rejected the upload |
+| 503 | `DB_NOT_CONFIGURED` | D1 binding missing |
+| 503 | `STORAGE_NOT_CONFIGURED` | Origin or target binding missing |
+| 503 | `MISSING_PROVIDER_CONFIG` | Origin credentials could not be loaded for download |
+
+---
+
 ### Delete File
 
 ```
@@ -515,6 +628,16 @@ curl -X DELETE -H "Authorization: Bearer <token>" \
 | `OBJECT_NOT_FOUND` | 404 | File data not found in storage backend |
 | `PUBLIC_FILE_NAME_AMBIGUOUS` | 409 | Multiple public files share the same filename |
 
+### Duplicate / Replica Errors
+
+| Code | HTTP Status | Description |
+|------|-------------|-------------|
+| `FILE_NAME_AMBIGUOUS_OWNER` | 409 | `file_name` matches more than one file owned by the caller |
+| `ORIGIN_NOT_READY` | 409 | Source file is not in the `ready` state |
+| `ORIGIN_OBJECT_MISSING` | 502 | Source bytes could not be read from the origin provider |
+| `DUPLICATE_FAILED` | 502 | Target provider rejected the upload during duplicate |
+| `ALL_REPLICAS_FAILED` | 502 | Every replica in the group failed to serve the file |
+
 ### System Errors
 
 | Code | HTTP Status | Description |
@@ -584,11 +707,42 @@ Rate limits are enforced via Cloudflare native `RateLimiter` bindings:
 | Endpoint | Binding | Key |
 |----------|---------|-----|
 | `POST /files` | `UPLOAD_RATE_LIMITER` | IP address |
+| `POST /files/duplicate` | `UPLOAD_RATE_LIMITER` | IP address |
+| `POST /files/:id/duplicate` | `UPLOAD_RATE_LIMITER` | IP address |
 | `GET /files/:name` | `DOWNLOAD_RATE_LIMITER` | IP address |
 | `GET /files/:id/content` | `DOWNLOAD_RATE_LIMITER` | IP address |
 | `GET /files/:id/download` | `DOWNLOAD_RATE_LIMITER` | IP address |
 
 When the binding is absent (e.g., local development), rate limiting is disabled.
+
+## Replicas & Failover
+
+Every file row belongs to a *replica group*. A new upload is the sole member of
+its own group (`replica_group_id` equals its `id`); copies created via the
+duplicate endpoint share their source's `replica_group_id`. When a download
+request resolves a file row, the worker picks one of the group's healthy
+replicas at random and streams its bytes back. If that pick errors out, the
+worker tries the next sibling in the group; only if *every* sibling fails does
+the request return `502 ALL_REPLICAS_FAILED`.
+
+This makes it possible to:
+
+- spread reads across providers, reducing the risk of hitting per-provider rate
+  limits;
+- ride through a single-provider outage as long as at least one replica is
+  still reachable.
+
+`GET /files/:name` (public file lookup by filename) follows the same rule:
+multiple public rows with the same name are merged into one logical file as
+long as they belong to the same replica group. Different groups sharing a name
+still return `409 PUBLIC_FILE_NAME_AMBIGUOUS`.
+
+Configuration:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REPLICA_FAILOVER_ENABLED` | `true` | Set to `false` to disable failover and always serve from the original row |
+| `MAX_DUPLICATE_SIZE_BYTES` | `MAX_UPLOAD_SIZE_BYTES` | Per-request cap for duplicate operations |
 
 ## File Metadata Schema
 
@@ -607,6 +761,9 @@ All file metadata responses include the following fields:
 | `owner_id` | integer | ID of the user who uploaded the file |
 | `checksum` | string \| null | Optional checksum provided at upload |
 | `external_id` | string \| null | Provider-side object identifier |
+| `origin_file_id` | UUID \| null | Immediate parent when this row is a duplicate |
+| `replica_group_id` | UUID | Group root; equal to `id` for non-duplicates |
+| `is_replica` | integer | `1` when this row is a copy, `0` otherwise |
 | `created_at` | string (datetime) | Creation timestamp |
 | `updated_at` | string (datetime) | Last update timestamp |
 | `deleted_at` | string \| null | Soft-delete timestamp (null if active) |
