@@ -69,6 +69,9 @@ PRAGMA index_info(idx_files_owner_active);
 
 -- list all records in `files`
 SELECT * FROM files;
+SELECT * FROM files where name='my-personal-projects.json';
+update files set access_level='private' where id='68c7c8af-6ed1-48b0-a0c5-c8e55a131fb1';
+
 
 -- list all records in `_mf_entries` (only check with KV sqlite database)
 SELECT * FROM _mf_entries;

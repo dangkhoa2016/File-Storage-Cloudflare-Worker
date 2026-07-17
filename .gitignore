@@ -7,3 +7,4 @@ dist/
 .env.staging
 wrangler.prod.jsonc
 wrangler.staging.jsonc
+temp
